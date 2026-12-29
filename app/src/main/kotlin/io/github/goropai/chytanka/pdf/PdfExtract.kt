@@ -1,0 +1,163 @@
+package io.github.goropai.chytanka.pdf
+
+import com.tom_roush.pdfbox.contentstream.operator.Operator
+import com.tom_roush.pdfbox.cos.COSBase
+import com.tom_roush.pdfbox.cos.COSName
+import com.tom_roush.pdfbox.cos.COSNumber
+import com.tom_roush.pdfbox.io.MemoryUsageSetting
+import com.tom_roush.pdfbox.pdmodel.PDDocument
+import com.tom_roush.pdfbox.pdmodel.font.PDSimpleFont
+import com.tom_roush.pdfbox.pdmodel.graphics.image.PDImageXObject
+import com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.outline.PDOutlineNode
+import com.tom_roush.pdfbox.text.PDFTextStripper
+import com.tom_roush.pdfbox.text.TextPosition
+import com.tom_roush.pdfbox.util.Vector
+import io.github.goropai.chytanka.core.book.BookMetadata
+import io.github.goropai.chytanka.core.book.guessLanguage
+import io.github.goropai.chytanka.core.convert.PdfImage
+import io.github.goropai.chytanka.core.convert.PdfLine
+import io.github.goropai.chytanka.core.convert.PdfOutline
+import io.github.goropai.chytanka.core.convert.PdfPageText
+import io.github.goropai.chytanka.core.convert.PdfReflow
+import io.github.goropai.chytanka.core.convert.PdfSymbols
+import java.io.File
+import java.io.StringWriter
+
+/** PDF → EPUB. Кодування зображень залежить від платформи, тому передається ззовні. */
+object PdfExtract {
+    fun toEpub(source: File, target: File, tempDir: File, encode: (PDImageXObject) -> ByteArray?, onPage: (Int, Int) -> Unit = { _, _ -> }) {
+        PDDocument.load(source, "", MemoryUsageSetting.setupMixed(48L shl 20).setTempDir(tempDir)).use { doc ->
+            val seen = HashMap<COSBase, Int>()
+            val pages = ArrayList<PdfPageText>()
+            for (n in 1..doc.numberOfPages) {
+                onPage(n, doc.numberOfPages)
+                pages += runCatching { Collector(encode, seen).page(doc, n) }.getOrElse { if (it is InterruptedException) throw it; PdfPageText(emptyList(), emptyList(), 600f, 800f) }
+            }
+            val outline = ArrayList<PdfOutline>()
+            runCatching { doc.documentCatalog.documentOutline?.let { walk(doc, it, 0, outline) } }
+            val info = doc.documentInformation
+            val name = source.nameWithoutExtension
+            val title = info?.title?.trim()?.takeIf { t -> t.length > 3 && !t.contains(Regex("(?i)untitled|\\.(docx?|indd|pdf|qxd)|microsoft word")) } ?: name
+            val meta = BookMetadata(title, listOfNotNull(info?.author?.trim()?.ifBlank { null }), guessLanguage(pages.drop(pages.size / 3).take(20).joinToString(" ") { p -> p.lines.joinToString(" ") { it.text } }))
+            PdfReflow(pages, outline, meta).write(target)
+        }
+    }
+
+    private fun walk(doc: PDDocument, node: PDOutlineNode, depth: Int, out: MutableList<PdfOutline>) {
+        for (i in node.children()) {
+            val page = runCatching { i.findDestinationPage(doc)?.let { doc.pages.indexOf(it) } }.getOrNull() ?: -1
+            if (page >= 0 && !i.title.isNullOrBlank()) out += PdfOutline(PdfSymbols.clean(i.title.trim()) { "" }, page, depth)
+            if (depth < 2 && out.size < 3000) walk(doc, i, depth + 1, out)
+        }
+    }
+
+    private class Collector(val encode: (PDImageXObject) -> ByteArray?, val seen: MutableMap<COSBase, Int>) : PDFTextStripper() {
+        private val lines = ArrayList<PdfLine>()
+        private val images = ArrayList<PdfImage>()
+        private val sb = StringBuilder()
+        private val pos = ArrayList<TextPosition>()
+        private var height = 0f; private var width = 0f
+
+        fun page(doc: PDDocument, n: Int): PdfPageText {
+            val box = doc.getPage(n - 1).cropBox
+            val rotated = doc.getPage(n - 1).rotation % 180 != 0
+            width = if (rotated) box.height else box.width; height = if (rotated) box.width else box.height
+            startPage = n; endPage = n
+            upright = ((doc.getPage(n - 1).rotation % 360 + 360) % 360).toFloat()
+            writeText(doc, StringWriter())
+            flush()
+            sideways()
+            return PdfPageText(lines.map(::marked), images, width, height)
+        }
+
+        /** Браузери малюють маркери списків кружечками, а не символами: [ліво, право, середина по вертикалі]. */
+        private val dots = ArrayList<FloatArray>()
+        private val path = ArrayList<Float>(); private var curves = 0
+
+        private fun marked(l: PdfLine): PdfLine {
+            if (dots.none { it[1] <= l.x && l.x - it[0] < l.size * 2.5f && it[2] < l.y && it[2] > l.y - l.size }) return l
+            return PdfLine("• " + l.text.trimStart(), l.x, l.y, l.right, l.size, l.bold, l.mono)
+        }
+
+        private fun draw(op: String, args: List<COSBase>) {
+            when (op) {
+                "m", "l", "c", "v", "y" -> if (path.size < 200) { args.forEach { path += (it as COSNumber).floatValue() }; if (op == "c") curves++ }
+                "f", "F", "f*", "B", "B*", "b", "b*" -> {
+                    if (curves >= 4 && path.size in 24..199) {
+                        val m = graphicsState.currentTransformationMatrix
+                        val points = path.chunked(2) { m.transform(Vector(it[0], it[1])) }
+                        val left = points.minOf { it.x }; val right = points.maxOf { it.x }; val low = points.minOf { it.y }; val high = points.maxOf { it.y }
+                        val w = right - left; val h = high - low
+                        if (w in 1.5f..9f && h in w * .8f..w * 1.25f) dots += floatArrayOf(left, right, height - (low + high) / 2)
+                    }
+                    path.clear(); curves = 0
+                }
+                "n", "S", "s" -> { path.clear(); curves = 0 }
+            }
+        }
+
+        /** Текст, повернутий відносно сторінки (таблиця боком): PDFBox ріже такі рядки посеред слів, тому складаємо їх самі. */
+        private val turned = ArrayList<TextPosition>(); private var upright = 0f
+
+        override fun processTextPosition(t: TextPosition) { if (t.dir != upright) turned += t else super.processTextPosition(t) }
+
+        private fun sideways() {
+            var last: TextPosition? = null
+            for (t in turned) {
+                last?.let { p ->
+                    val gap = t.xDirAdj - (p.xDirAdj + p.widthDirAdj); val em = maxOf(p.heightDir, t.heightDir) * 1.4f
+                    if (t.dir != p.dir || kotlin.math.abs(t.yDirAdj - p.yDirAdj) > em * .4f || gap > em * 1.5f || gap < -em * .7f) flush()
+                    else if (gap > em * .16f && !sb.endsWith(" ") && !t.unicode.isNullOrBlank()) sb.append(' ')
+                }
+                writeString(t.unicode.orEmpty(), mutableListOf(t)); last = t
+            }
+            flush(); turned.clear()
+        }
+
+        override fun writeString(text: String, positions: MutableList<TextPosition>) {
+            pos += positions
+            // Символ під номером i належить позиції at[i], якщо текст не змінився під час нормалізації.
+            val at = if (positions.sumOf { it.unicode?.length ?: 0 } == text.length) positions.flatMap { p -> List(p.unicode?.length ?: 0) { p } } else null
+            val fixed = if (at == null || '\uFFFD' !in text) text else buildString(text.length) { text.forEachIndexed { i, c -> append(if (c == '\uFFFD') byCode(at[i]) ?: c else c) } }
+            sb.append(PdfSymbols.clean(fixed) { (at?.get(it) ?: positions.firstOrNull())?.font?.name.orEmpty() })
+        }
+
+        /** Деякі PDF описують символ як невідомий, хоча кодування шрифту його визначає. */
+        private fun byCode(p: TextPosition): Char? = runCatching {
+            val font = p.font as? PDSimpleFont ?: return null
+            font.glyphList.toUnicode(font.encoding.getName(p.characterCodes.single()))?.singleOrNull()
+        }.getOrNull()
+        override fun writeWordSeparator() { sb.append(' ') }
+        override fun writeLineSeparator() = flush()
+
+        private fun flush() {
+            val text = sb.toString().replace('\u0000', ' '); sb.clear()
+            val p = pos.filter { !it.unicode.isNullOrBlank() }
+            if (p.isNotEmpty() && text.isNotBlank()) {
+                fun share(test: (String) -> Boolean) = p.count { t -> test(t.font?.name.orEmpty().lowercase()) } * 2 > p.size
+                lines += PdfLine(
+                    text, p.minOf { it.xDirAdj }, p.first().yDirAdj, p.maxOf { it.xDirAdj + it.widthDirAdj },
+                    p.map { it.fontSizeInPt.takeIf { s -> s > 1.5f } ?: it.heightDir * 1.4f }.sorted()[p.size / 2],
+                    share { "bold" in it || "black" in it || "semibold" in it || "heavy" in it },
+                    share { f -> listOf("mono", "courier", "consol", "code", "menlo", "typewriter", "cmtt").any { it in f } },
+                )
+            }
+            pos.clear()
+        }
+
+        override fun processOperator(operator: Operator, operands: MutableList<COSBase>) {
+            runCatching { draw(operator.name, operands) }
+            if (operator.name == "Do") runCatching {
+                val name = operands.firstOrNull() as? COSName ?: return@runCatching
+                val image = resources.getXObject(name) as? PDImageXObject ?: return@runCatching
+                val m = graphicsState.currentTransformationMatrix
+                val w = kotlin.math.abs(m.scalingFactorX); val h = kotlin.math.abs(m.scalingFactorY)
+                // Дрібні значки, лінії та фони, що повторюються на сторінках, пропускаємо.
+                val count = seen.merge(image.cosObject, 1, Int::plus)!!
+                if (w < 40 || h < 30 || image.width < 60 || image.height < 40 || count > 2) return@runCatching
+                encode(image)?.let { images += PdfImage(it, height - m.translateY - h) }
+            }
+            super.processOperator(operator, operands)
+        }
+    }
+}

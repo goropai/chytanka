@@ -1,0 +1,127 @@
+package io.github.goropai.chytanka.data
+
+import android.content.Context
+import androidx.room.*
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
+import kotlinx.coroutines.flow.Flow
+
+@Entity(indices = [Index("path", unique = true)])
+data class Book(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val path: String, val format: String, val size: Long, val modified: Long, val added: Long,
+    val title: String, val author: String = "", val series: String? = null, val seriesIndex: String? = null,
+    val language: String? = null, val description: String? = null, val cover: String? = null,
+    val opened: Long = 0, val progress: Float = 0f, val chapter: Int = 0, val block: Int = 0, val offset: Int = 0,
+    val favorite: Boolean = false, val toRead: Boolean = false, val haveRead: Boolean = false,
+    val missing: Boolean = false, val trashed: Boolean = false, val scanned: Boolean = false,
+    /** Для PDF: сторінка оригіналу та чи відкрито книгу в режимі тексту. */
+    val page: Int = 0, val textMode: Boolean = false,
+)
+
+@Entity(foreignKeys = [ForeignKey(Book::class, ["id"], ["bookId"], ForeignKey.CASCADE)], indices = [Index("bookId")])
+data class Bookmark(@PrimaryKey(autoGenerate = true) val id: Long = 0, val bookId: Long, val chapter: Int, val block: Int, val offset: Int, val text: String, val created: Long)
+
+@Entity(foreignKeys = [ForeignKey(Book::class, ["id"], ["bookId"], ForeignKey.CASCADE)], indices = [Index("bookId")])
+data class Quote(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0, val bookId: Long, val chapter: Int,
+    val startBlock: Int, val startOffset: Int, val endBlock: Int, val endOffset: Int,
+    val text: String, val color: Int = 0, val note: String = "", val created: Long,
+)
+
+@Entity data class Shelf(@PrimaryKey(autoGenerate = true) val id: Long = 0, val name: String)
+
+@Entity(
+    primaryKeys = ["shelfId", "bookId"], indices = [Index("bookId")],
+    foreignKeys = [ForeignKey(Shelf::class, ["id"], ["shelfId"], ForeignKey.CASCADE), ForeignKey(Book::class, ["id"], ["bookId"], ForeignKey.CASCADE)],
+)
+data class ShelfBook(val shelfId: Long, val bookId: Long)
+
+/** Аудіокнига - тека з доріжками (або один великий файл). */
+@Entity(indices = [Index("path", unique = true)])
+data class AudioBook(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0, val path: String, val title: String, val author: String = "", val cover: String? = null,
+    val tracks: Int, val duration: Long = 0, val track: Int = 0, val position: Long = 0, val speed: Float = 1f, val played: Long = 0, val finished: Boolean = false, val missing: Boolean = false,
+)
+
+/** ASK - рушій недоступний, користувач має вибрати, як продовжити; WAITING - вибрано чекати, доки відновиться квота. */
+enum class JobState { QUEUED, RUNNING, PAUSED, FAILED, DONE, ASK, WAITING }
+
+/** Незбережений переклад: файли лежать у тимчасовій теці, доки користувач не збереже або не відхилить їх. */
+@Entity
+data class Translation(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0, val bookId: Long, val bookPath: String, val title: String, val source: String?, val target: String,
+    val review: Boolean, val offlineOnly: Boolean, val improve: Boolean = false, val state: JobState = JobState.QUEUED, val done: Int = 0, val total: Int = 0, val offlineUnits: Int = 0,
+    val engine: String? = null, val message: String? = null, val inputTokens: Long = 0, val outputTokens: Long = 0, val created: Long,
+    /** Рушій цієї книги: «geminiFree/gemini-helium». Сам не змінюється, доки користувач не вибере інший. */
+    val llm: String? = null,
+    /** Коли відновиться квота. Після вибору «чекати» зберігається, тож наступного дня книга чекатиме вже без запитання. */
+    val resumeAt: Long? = null,
+)
+
+@Dao
+interface Books {
+    @Query("SELECT * FROM Book") fun all(): Flow<List<Book>>
+    @Query("SELECT * FROM Book") suspend fun list(): List<Book>
+    @Query("SELECT * FROM Book WHERE id = :id") suspend fun get(id: Long): Book?
+    @Query("SELECT * FROM Book WHERE id = :id") fun watch(id: Long): Flow<Book?>
+    @Query("SELECT * FROM Book WHERE path = :path") suspend fun byPath(path: String): Book?
+    @Insert(onConflict = OnConflictStrategy.IGNORE) suspend fun insert(b: Book): Long
+    @Update suspend fun update(b: Book)
+    @Query("UPDATE Book SET missing = :missing WHERE id = :id") suspend fun missing(id: Long, missing: Boolean)
+    @Query("UPDATE Book SET title=:title, author=:author, series=:series, seriesIndex=:index, language=:lang, description=:description, cover=:cover, scanned=1 WHERE id=:id")
+    suspend fun meta(id: Long, title: String, author: String, series: String?, index: String?, lang: String?, description: String?, cover: String?)
+    @Query("UPDATE Book SET chapter=:chapter, block=:block, offset=:offset, progress=:progress, opened=:time WHERE id=:id")
+    suspend fun position(id: Long, chapter: Int, block: Int, offset: Int, progress: Float, time: Long)
+    @Query("UPDATE Book SET page=:page, progress=:progress, opened=:time WHERE id=:id") suspend fun page(id: Long, page: Int, progress: Float, time: Long)
+    @Query("UPDATE Book SET textMode=:on WHERE id=:id") suspend fun textMode(id: Long, on: Boolean)
+    @Query("UPDATE Book SET opened=:time WHERE id=:id") suspend fun opened(id: Long, time: Long)
+    @Query("DELETE FROM Book WHERE id = :id") suspend fun delete(id: Long)
+
+    @Query("SELECT * FROM Bookmark WHERE bookId=:id ORDER BY chapter, block, offset") fun bookmarks(id: Long): Flow<List<Bookmark>>
+    @Insert suspend fun insert(b: Bookmark)
+    @Delete suspend fun delete(b: Bookmark)
+    @Update suspend fun update(b: Bookmark)
+    @Query("UPDATE Book SET chapter=:chapter, block=:block, offset=:offset WHERE id=:id") suspend fun place(id: Long, chapter: Int, block: Int, offset: Int)
+    @Query("SELECT * FROM Quote WHERE bookId=:id ORDER BY chapter, startBlock, startOffset") fun quotes(id: Long): Flow<List<Quote>>
+    @Query("SELECT * FROM Quote ORDER BY created DESC") fun allQuotes(): Flow<List<Quote>>
+    @Insert suspend fun insert(q: Quote): Long
+    @Update suspend fun update(q: Quote)
+    @Delete suspend fun delete(q: Quote)
+
+    @Query("SELECT * FROM Shelf ORDER BY name") fun shelves(): Flow<List<Shelf>>
+    @Query("SELECT * FROM ShelfBook") fun shelfBooks(): Flow<List<ShelfBook>>
+    @Insert suspend fun insert(s: Shelf): Long
+    @Delete suspend fun delete(s: Shelf)
+    @Insert(onConflict = OnConflictStrategy.IGNORE) suspend fun insert(s: ShelfBook)
+    @Delete suspend fun delete(s: ShelfBook)
+
+    @Query("SELECT * FROM AudioBook WHERE missing = 0 ORDER BY played DESC, title") fun audio(): Flow<List<AudioBook>>
+    @Query("SELECT * FROM AudioBook") suspend fun audioList(): List<AudioBook>
+    @Query("SELECT * FROM AudioBook WHERE id=:id") fun watchAudio(id: Long): Flow<AudioBook?>
+    @Query("SELECT * FROM AudioBook WHERE id=:id") suspend fun getAudio(id: Long): AudioBook?
+    @Insert(onConflict = OnConflictStrategy.IGNORE) suspend fun insert(a: AudioBook): Long
+    @Update suspend fun update(a: AudioBook)
+    @Query("UPDATE AudioBook SET track=:track, position=:pos, played=:time, finished=:finished WHERE id=:id") suspend fun audioPosition(id: Long, track: Int, pos: Long, time: Long, finished: Boolean)
+    @Query("UPDATE AudioBook SET speed=:speed WHERE id=:id") suspend fun audioSpeed(id: Long, speed: Float)
+
+    @Query("SELECT * FROM Translation ORDER BY created DESC") fun translations(): Flow<List<Translation>>
+    @Query("SELECT * FROM Translation WHERE id=:id") suspend fun translation(id: Long): Translation?
+    @Query("SELECT * FROM Translation WHERE state IN ('QUEUED','RUNNING') OR (state = 'WAITING' AND resumeAt <= :now) ORDER BY created LIMIT 1") suspend fun nextJob(now: Long = System.currentTimeMillis()): Translation?
+    @Query("SELECT MIN(resumeAt) FROM Translation WHERE state = 'WAITING'") suspend fun nextWake(): Long?
+    @Query("UPDATE Translation SET state=:state, message=:message, resumeAt=:resumeAt WHERE id=:id") suspend fun stopped(id: Long, state: JobState, message: String?, resumeAt: Long?)
+    @Insert suspend fun insert(t: Translation): Long
+    @Update suspend fun update(t: Translation)
+    @Query("UPDATE Translation SET state=:state, message=:message WHERE id=:id") suspend fun state(id: Long, state: JobState, message: String?)
+    @Query("UPDATE Translation SET done=:done, total=:total, offlineUnits=:offline, engine=:engine, message=:message, inputTokens=inputTokens+:input, outputTokens=outputTokens+:output WHERE id=:id")
+    suspend fun progress(id: Long, done: Int, total: Int, offline: Int, engine: String?, message: String?, input: Long, output: Long)
+    @Query("DELETE FROM Translation WHERE id=:id") suspend fun deleteTranslation(id: Long)
+}
+
+@Database(entities = [Book::class, Bookmark::class, Quote::class, Shelf::class, ShelfBook::class, AudioBook::class, Translation::class], version = 2, exportSchema = false)
+abstract class Db : RoomDatabase() {
+    abstract fun books(): Books
+    companion object { fun open(c: Context) = Room.databaseBuilder(c, Db::class.java, "library.db").addMigrations(object : Migration(1, 2) {
+        override fun migrate(db: SupportSQLiteDatabase) { db.execSQL("ALTER TABLE Translation ADD COLUMN llm TEXT"); db.execSQL("ALTER TABLE Translation ADD COLUMN resumeAt INTEGER") }
+    }).build() }
+}

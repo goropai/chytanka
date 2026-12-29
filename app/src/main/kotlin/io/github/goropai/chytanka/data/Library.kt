@@ -1,0 +1,223 @@
+package io.github.goropai.chytanka.data
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.pdf.PdfRenderer
+import android.media.MediaMetadataRetriever
+import android.os.Build
+import android.os.Environment
+import android.os.ParcelFileDescriptor
+import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
+import io.github.goropai.chytanka.app
+import io.github.goropai.chytanka.core.book.EpubBook
+import io.github.goropai.chytanka.core.book.Place
+import io.github.goropai.chytanka.core.book.Relocator
+import io.github.goropai.chytanka.core.convert.Converters
+import io.github.goropai.chytanka.pdf.PdfExtract
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.IOException
+
+class Library(private val context: Context, private val dao: Books) {
+    val scanning = MutableStateFlow<String?>(null)
+    /** Перебіг перетворення PDF на текст: 0..1 або null. */
+    val converting = MutableStateFlow<Float?>(null)
+    private val scanLock = Mutex()
+    private val convertLock = Mutex()
+    private val covers = File(context.filesDir, "covers").apply { mkdirs() }
+    private val epubs = File(context.cacheDir, "epub").apply { mkdirs() }
+
+    fun hasAccess() = if (Build.VERSION.SDK_INT >= 30) Environment.isExternalStorageManager()
+        else context.checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) == android.content.pm.PackageManager.PERMISSION_GRANTED
+
+    private fun roots(): List<File> = (listOf(Environment.getExternalStorageDirectory()) +
+        context.getExternalFilesDirs(null).filterNotNull().map { File(it.path.substringBefore("/Android/data")) }).distinctBy { it.absolutePath }.filter { it.isDirectory }
+
+    suspend fun scan(force: Boolean = false) {
+        if (!hasAccess() || !force && scanLock.isLocked) return
+        scanLock.withLock {
+            withContext(Dispatchers.IO) {
+                try {
+                    scanning.value = "Пошук файлів"
+                    val found = ArrayList<File>(); val audio = HashMap<File, MutableList<File>>()
+                    for (r in roots()) r.walkTopDown().onEnter { d -> !d.name.startsWith(".") && !(d.name == "Android" && d.parentFile == r) && !File(d, ".nomedia").exists() || d == r }.forEach { f ->
+                        currentCoroutineContext().ensureActive()
+                        if (!f.isFile) return@forEach
+                        val ext = Converters.formatOf(f.name)
+                        when {
+                            ext in audioFormats -> audio.getOrPut(f.parentFile!!) { ArrayList() } += f
+                            ext in formats && acceptable(f, ext) -> found += f
+                        }
+                    }
+                    val known = dao.list().associateBy { it.path }
+                    val present = found.mapTo(HashSet()) { it.path }
+                    known.values.forEach { b -> val gone = b.path !in present && !File(b.path).exists(); if (gone != b.missing) dao.missing(b.id, gone) }
+                    for (f in found) {
+                        val old = known[f.path]
+                        if (old == null) dao.insert(Book(path = f.path, format = Converters.formatOf(f.name), size = f.length(), modified = f.lastModified(), added = System.currentTimeMillis(), title = f.name.substringBeforeLast('.')))
+                        else if (old.size != f.length() || old.modified != f.lastModified()) dao.update(old.copy(size = f.length(), modified = f.lastModified(), scanned = false))
+                    }
+                    scanAudio(audio)
+                    val fresh = dao.list().filter { !it.scanned && !it.missing }
+                    fresh.forEachIndexed { i, b -> currentCoroutineContext().ensureActive(); scanning.value = "Опис книг: ${i + 1} з ${fresh.size}"; describe(b) }
+                } finally { scanning.value = null }
+            }
+        }
+    }
+
+    /** Дрібні службові .txt/.html/.md не вважаємо книгами. */
+    private fun acceptable(f: File, ext: String) = f.length() > when (ext) { "txt", "html", "htm", "md" -> 8_000L; else -> 200L }
+
+    private suspend fun describe(b: Book) {
+        val f = File(b.path); val cover = File(covers, "${b.id}.jpg")
+        runCatching {
+            if (b.format == "pdf") {
+                pdfCover(f, cover)
+                dao.meta(b.id, b.title, b.author, null, null, b.language, null, cover.takeIf { it.exists() }?.path)
+            } else if (b.format in setOf("txt", "html", "htm", "md", "docx", "rtf") && f.length() > 3_000_000) dao.meta(b.id, b.title, "", null, null, null, null, null)
+            else EpubBook(epub(b)).use { e ->
+                e.coverPath?.let { e.bytes(it) }?.let { saveCover(it, cover) }
+                val m = e.metadata
+                val title = m.title.takeIf { t -> t.length > 1 && t.lowercase() !in setOf("unknown", "book title", "untitled", "title") } ?: b.title
+                dao.meta(b.id, title, m.authors.filter { it.lowercase() !in setOf("unknown", "python-docx") }.joinToString(", "), m.series, m.seriesIndex, m.language, m.description, cover.takeIf { it.exists() }?.path)
+            }
+        }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it; dao.meta(b.id, b.title, b.author, b.series, b.seriesIndex, b.language, b.description, null) }
+    }
+
+    private fun saveCover(data: ByteArray, to: File) {
+        val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(data, 0, data.size, o)
+        if (o.outWidth <= 0) return
+        var s = 1; while (o.outWidth / (s * 2) >= 360) s *= 2
+        val bmp = BitmapFactory.decodeByteArray(data, 0, data.size, BitmapFactory.Options().apply { inSampleSize = s }) ?: return
+        to.outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 85, it) }; bmp.recycle()
+    }
+
+    private fun pdfCover(f: File, to: File) = ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY).use { fd ->
+        PdfRenderer(fd).use { r -> r.openPage(0).use { p ->
+            val bmp = Bitmap.createBitmap(400, (400f * p.height / p.width).toInt().coerceIn(1, 1200), Bitmap.Config.ARGB_8888); bmp.eraseColor(-1)
+            p.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+            to.outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 85, it) }; bmp.recycle()
+        } }
+    }
+
+    private val audioBookDir = Regex("audio ?-?_?books?|аудіо ?-?книг|аудио ?-?книг")
+    private fun spoken(f: File): Boolean {
+        val r = MediaMetadataRetriever()
+        return try { r.setDataSource(f.path); r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_GENRE).orEmpty().lowercase().let { g -> listOf("audiobook", "audio book", "speech", "spoken", "аудіокниг", "аудиокниг").any { it in g } } } catch (_: Exception) { false } finally { runCatching { r.release() } }
+    }
+
+    private suspend fun scanAudio(folders: Map<File, List<File>>) {
+        val known = dao.audioList().associateBy { it.path }
+        // Музику від аудіокниг відрізняємо за форматом m4b, назвою теки або жанром; решту теки показуємо лише на прохання.
+        val all = context.app.prefs.now.allAudio
+        val books = folders.filter { (d, l) ->
+            val parts = d.path.lowercase().split('/')
+            parts.none { it in setOf("ringtones", "notifications", "alarms", "recordings", "call", "callrecordings", "whatsapp", "telegram") } &&
+                (l.any { it.extension.lowercase() == "m4b" } || parts.any { p -> audioBookDir.containsMatchIn(p) } || all && l.sumOf { it.length() } > 15_000_000 || spoken(l.first()))
+        }
+        known.values.forEach { a -> if (books.keys.none { it.path == a.path } != a.missing) dao.update(a.copy(missing = !a.missing)) }
+        var n = 0
+        for ((dir, files) in books) {
+            scanning.value = "Аудіокниги: ${++n} з ${books.size}"
+            if (known[dir.path]?.tracks == files.size) continue
+            var title: String? = null; var author: String? = null; var art: ByteArray? = null; var duration = 0L
+            val sorted = tracks(dir)
+            sorted.forEachIndexed { i, f ->
+                val r = MediaMetadataRetriever()
+                runCatching {
+                    r.setDataSource(f.path)
+                    duration += r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0
+                    if (i == 0) { title = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM); author = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST); art = r.embeddedPicture }
+                }
+                runCatching { r.release() }
+            }
+            val cover = File(covers, "a${dir.path.hashCode().toUInt()}.jpg")
+            (art ?: dir.listFiles()?.firstOrNull { it.extension.lowercase() in setOf("jpg", "jpeg", "png") }?.readBytes())?.let { runCatching { saveCover(it, cover) } }
+            val clean = title?.trim()?.takeIf { it.length > 1 && !it.contains('\uFFFD') && it.none { c -> c in 'À'..'ÿ' } } ?: dir.name
+            val a = AudioBook(path = dir.path, title = clean, author = author?.takeIf { s -> s.none { it in 'À'..'ÿ' || it == '\uFFFD' } }.orEmpty(), cover = cover.takeIf { it.exists() }?.path, tracks = files.size, duration = duration)
+            val old = known[dir.path]
+            if (old == null) dao.insert(a) else dao.update(old.copy(tracks = a.tracks, duration = a.duration, cover = a.cover, missing = false))
+        }
+    }
+
+    /** EPUB для читання: оригінал або результат перетворення з кешу. */
+    suspend fun epub(b: Book): File {
+        val f = File(b.path)
+        if (!f.exists()) throw IOException("Файл не знайдено: ${b.path}")
+        if (b.format == "epub") return f
+        val out = File(epubs, "${b.id}-${f.length()}-${f.lastModified()}-v$CONVERTER.epub")
+        return convertLock.withLock {
+            if (!out.exists()) {
+                runInterruptible(Dispatchers.IO) { if (b.format == "pdf") pdf(f, out, b) else Converters.toEpub(f, out) }
+                val old = epubs.listFiles()?.filter { it.name.startsWith("${b.id}-") && it != out }.orEmpty()
+                old.maxByOrNull { it.lastModified() }?.let { relocate(b.id, it, out) }
+                old.forEach { it.delete() }
+            } else out.setLastModified(System.currentTimeMillis())
+            out
+        }
+    }
+
+    /** Після нового перетворення місце читання, закладки й цитати лишаються на тому самому тексті. */
+    private suspend fun relocate(id: Long, old: File, new: File) = withContext(Dispatchers.IO) { try {
+        EpubBook(old).use { a -> EpubBook(new).use { n ->
+            val r = Relocator(a, n)
+            dao.get(id)?.let { b -> if (b.chapter + b.block + b.offset > 0) r.move(Place(b.chapter, b.block, b.offset))?.let { dao.place(id, it.chapter, it.block, it.offset) } }
+            dao.bookmarks(id).first().forEach { m -> r.move(Place(m.chapter, m.block, m.offset))?.let { dao.update(m.copy(chapter = it.chapter, block = it.block, offset = it.offset)) } }
+            dao.quotes(id).first().forEach { q -> r.move(Place(q.chapter, q.startBlock, q.startOffset), Place(q.chapter, q.endBlock, q.endOffset))?.let { (s, e) -> if (s.chapter == e.chapter) dao.update(q.copy(chapter = s.chapter, startBlock = s.block, startOffset = s.offset, endBlock = e.block, endOffset = e.offset)) } }
+        } }
+    } catch (e: CancellationException) { throw e } catch (e: Exception) { android.util.Log.w("Library", "Місця не перенесено", e) } }
+
+    private fun pdf(f: File, out: File, b: Book) {
+        PDFBoxResourceLoader.init(context)
+        val tmp = File(context.cacheDir, "pdf").apply { mkdirs() }; val part = File(out.path + ".part")
+        try {
+            PdfExtract.toEpub(f, part, tmp, { img ->
+                runCatching {
+                    val o = ByteArrayOutputStream()
+                    val scale = maxOf(1, maxOf(img.width, img.height) / 1600)
+                    val bmp = img.getImage(null, scale)
+                    if (img.suffix == "jpg") bmp.compress(Bitmap.CompressFormat.JPEG, 88, o) else bmp.compress(Bitmap.CompressFormat.PNG, 100, o)
+                    bmp.recycle(); o.toByteArray()
+                }.getOrNull()
+            }) { n, total -> if (Thread.interrupted()) throw InterruptedException(); converting.value = n.toFloat() / total }
+            part.renameTo(out)
+        } finally { converting.value = null; part.delete(); tmp.listFiles()?.forEach { it.delete() } }
+    }
+
+    suspend fun add(file: File): Book? {
+        dao.byPath(file.path) ?: dao.insert(Book(path = file.path, format = Converters.formatOf(file.name), size = file.length(), modified = file.lastModified(), added = System.currentTimeMillis(), title = file.name.substringBeforeLast('.')))
+        dao.byPath(file.path)?.let { if (!it.scanned) withContext(Dispatchers.IO) { describe(it) } }
+        return dao.byPath(file.path)
+    }
+
+    companion object {
+        /** Збільшити після змін у перетворенні книг, щоб раніше перетворені було оновлено. */
+        private const val CONVERTER = 4
+        val formats = Converters.textFormats + "pdf"
+        val audioFormats = setOf("mp3", "m4a", "m4b", "ogg", "opus", "flac", "aac", "wav")
+
+        /** Природний порядок: «2» перед «10». */
+        val natural = Comparator<String> { a, b ->
+            val re = Regex("\\d+|\\D+"); val x = re.findAll(a.lowercase()).map { it.value }.toList(); val y = re.findAll(b.lowercase()).map { it.value }.toList()
+            for (i in 0 until minOf(x.size, y.size)) {
+                val m = x[i].toBigIntegerOrNull(); val n = y[i].toBigIntegerOrNull()
+                val c = if (m != null && n != null) m.compareTo(n) else x[i].compareTo(y[i])
+                if (c != 0) return@Comparator c
+            }
+            x.size - y.size
+        }
+        fun tracks(dir: File): List<File> = dir.listFiles().orEmpty().filter { it.isFile && it.extension.lowercase() in audioFormats }.sortedWith { a, b -> natural.compare(a.name, b.name) }
+    }
+}
