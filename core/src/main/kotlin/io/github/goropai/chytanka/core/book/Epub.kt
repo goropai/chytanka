@@ -41,7 +41,22 @@ class EpubBook(val file: File) : Closeable {
     val coverPath: String?
     val navPath: String?
     val ncxPath: String?
-    val toc: List<TocItem>
+    /** Зміст із файлу або, якщо він порожній чи коротший, зі сторінки змісту самої книги; коли немає й неї - із заголовків. */
+    val toc: List<TocItem> by lazy {
+        val own = runCatching(::readToc).getOrDefault(emptyList()); val page = printed.flatMap { it.second }
+        if (page.size > own.size * 2) page.distinctBy { Triple(it.title, it.path, it.fragment) } else own.ifEmpty { runCatching(::fromHeadings).getOrDefault(emptyList()) }
+    }
+    /** Розділи, що містять лише зміст: у тексті їх не показуємо, бо зміст відкривається окремо. */
+    val contentsPages: Set<Int> by lazy { printed.map { it.first }.toSet() + spine.indices.filter { AboutBook.contentsFile.containsMatchIn(spine[it].path) } }
+    /** Обкладинка, вихідні дані, подяки тощо: їх видно в «Про книгу». */
+    val aboutPages: Set<Int> by lazy { runCatching(::findAbout).getOrDefault(emptySet()) }
+    /** Показувати ці сторінки в тексті, як у надрукованій книзі. */
+    @Volatile var showAll = false
+    private val service: Set<Int> by lazy { (contentsPages + aboutPages).takeIf { it.size < spine.size }.orEmpty() }
+    val hidden: Set<Int> get() = if (showAll) emptySet() else service
+    private val printed: List<Pair<Int, List<TocItem>>> by lazy { runCatching(::findPrinted).getOrDefault(emptyList()) }
+    /** Найближчий розділ у напрямку [step], який варто показати; -1, якщо такого немає. */
+    fun shown(index: Int, step: Int = 1): Int { var i = index; while (i in spine.indices && i in hidden) i += step; return if (i in spine.indices) i else -1 }
 
     init {
         try {
@@ -63,7 +78,6 @@ class EpubBook(val file: File) : Closeable {
             val ncxId = opf.byLocal("spine").firstOrNull()?.attr("toc")
             ncxPath = (byId[ncxId] ?: manifest.firstOrNull { it.mediaType == NCX_TYPE })?.path?.takeIf(::exists)
             coverPath = findCover(opf, byId)
-            toc = readToc()
         } catch (e: Exception) {
             zip.close()
             throw if (e is IOException) e else IOException("Пошкоджений EPUB: ${file.name}", e)
@@ -124,6 +138,62 @@ class EpubBook(val file: File) : Closeable {
             ?: first?.byLocal("image")?.firstOrNull()?.let { it.attr("xlink:href").ifBlank { it.attr("href") } }
         if (!img.isNullOrBlank()) link(spine.first().path, img).first.takeIf(::exists)?.let { return it }
         return manifest.firstOrNull { it.mediaType.startsWith("image/") && "cover" in it.path.lowercase() }?.path?.takeIf(::exists)
+    }
+
+    private fun findAbout(): Set<Int> {
+        val marked = spine.indices.filter { AboutBook.aboutFile.containsMatchIn(spine[it].path) }.toSet()
+        // Книгу з PDF уже розібрано за сторінками.
+        if (marked.isNotEmpty() || spine.any { AboutBook.contentsFile.containsMatchIn(it.path) }) return marked
+        val guide = xml(opfPath).byLocal("reference").filter { it.attr("type").lowercase() in setOf("cover", "title-page", "copyright-page", "acknowledgements", "acknowledgments", "colophon") }.map { link(opfPath, it.attr("href")).first.lowercase() }.toSet()
+        val out = HashSet<Int>(); var main = false
+        for (n in spine.indices) {
+            if (n in contentsPages) continue
+            val back = n >= spine.size - 4; if ((n >= 12 || main) && !back || size(spine[n].path) > 200_000) { if (n < 12) main = true; continue }
+            val body = runCatching { xml(spine[n].path).byLocal("body").firstOrNull() }.getOrNull() ?: continue
+            val text = body.wholeText(); val head = body.getAllElements().firstOrNull { it.ownText().any(Char::isLetter) }
+            val image = body.getAllElements().any { it.local() == "img" || it.local() == "image" }
+            val typed = body.getAllElements().take(4).any { e -> e.attr("epub:type").split(' ').any { it in setOf("cover", "titlepage", "copyright-page", "acknowledgments", "colophon") } }
+            val short = text.count(Char::isLetter) < 25_000
+            if (short && (typed || spine[n].path.lowercase() in guide && !text.contains(Regex("(?s).{6000}"))) || AboutBook.isAbout(text, head?.text(), true, n == 0, image, metadata.title)) out += n
+            else if (text.count(Char::isLetter) > 3000) main = true
+        }
+        return out
+    }
+    /** Короткі відомості та повні тексти службових сторінок. */
+    fun aboutText(n: Int): String = runCatching { chapter(n).blocks.filter { it.isNotBlank() }.joinToString("\n\n") }.getOrDefault("")
+    val publisher: String? by lazy { runCatching { xml(opfPath).byLocal("publisher").firstOrNull()?.text()?.trim()?.ifEmpty { null } }.getOrNull() }
+
+    private fun findPrinted(): List<Pair<Int, List<TocItem>>> {
+        val opf = xml(opfPath); val declared = HashSet<String>(); navPath?.let { declared += it.lowercase() }
+        opf.byLocal("reference").filter { it.attr("type").equals("toc", true) }.forEach { declared += link(opfPath, it.attr("href")).first.lowercase() }
+        val out = ArrayList<Pair<Int, List<TocItem>>>()
+        for ((n, s) in spine.withIndex()) {
+            val named = s.path.lowercase() in declared; val near = n < 12 || n >= spine.size - 3 || out.lastOrNull()?.first == n - 1
+            if (!named && !near || size(s.path) > 1_500_000) continue
+            val doc = if (named || bytes(s.path)!!.decodeToString().split("<a ").size > 3) xml(s.path) else continue
+            val body = doc.byLocal("body").firstOrNull() ?: continue
+            val links = body.byLocal("a").filter { it.attr("href").isNotBlank() && ":" !in it.attr("href").substringBefore('/') }
+            val items = ArrayList<TocItem>(); fun lists(e: Element) = e.parents().count { it.local() == "ol" || it.local() == "ul" }
+            val base = links.minOfOrNull(::lists) ?: 0
+            for (a in links) {
+                val t = item(s.path, a.text().trim().ifEmpty { continue }, a.attr("href"), lists(a) - base); if (t.spineIndex < 0 || t.spineIndex == n) continue
+                val prev = items.lastOrNull()
+                // «1», «Назва» та «25» бувають трьома посиланнями в одне місце.
+                if (prev != null && prev.path == t.path && prev.fragment == t.fragment) { if (t.title.any(Char::isLetter)) items[items.lastIndex] = prev.copy(title = prev.title + " " + t.title) } else items += t
+            }
+            val all = body.text().count(Char::isLetter); val linked = links.sumOf { it.text().count(Char::isLetter) }
+            val title = body.getAllElements().firstOrNull { it.ownText().any(Char::isLetter) }?.text().orEmpty()
+            val share = linked.toFloat() / all.coerceAtLeast(1)
+            val follows = out.lastOrNull()?.first == n - 1
+            if (items.size >= 3 && items.map { it.path to it.fragment }.distinct().size >= 3 && share >= (if (named || io.github.goropai.chytanka.core.convert.ContentsFinder.isTitle(title)) .4f else if (follows) .8f else if (n < 12) .85f else 2f))
+                out += n to items.filter { it.title.any(Char::isLetterOrDigit) && !it.title.trim().matches(Regex("\\d+")) }.let { l -> if (l.any { it.depth > 0 }) l else l.map { it.copy(depth = io.github.goropai.chytanka.core.convert.ContentsFinder.level(it.title) ?: 0) } }
+        }
+        return out
+    }
+
+    private fun fromHeadings(): List<TocItem> = spine.mapIndexedNotNull { n, s ->
+        if (n in hidden || size(s.path) > 3_000_000) return@mapIndexedNotNull null
+        xml(s.path).getAllElements().firstOrNull { it.local() in setOf("h1", "h2", "h3") && it.text().isNotBlank() }?.let { TocItem(it.text().trim().take(200), s.path, null, if (it.local() == "h1") 0 else 1, n) }
     }
 
     private fun readToc(): List<TocItem> {

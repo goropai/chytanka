@@ -66,8 +66,9 @@
     if (page + d < 0) return J.onEdge(-1); if (page + d >= pages) return J.onEdge(1);
     show(page + d, true);
   }
-  function reveal(r, smooth) {
-    if (!r) return; const q = r.getClientRects()[0] || r.getBoundingClientRect();
+  // Перша літера після автоматичного переносу має два прямокутники: дефіс на попередньому рядку і саму себе.
+  function reveal(r, smooth, last) {
+    if (!r) return; const l = r.getClientRects(), q = l[last ? l.length - 1 : 0] || r.getBoundingClientRect();
     if (scroll) { if (q.top < 40 || q.bottom > H - 80) setPos(Math.max(0, q.top + pos() - H * 0.25), smooth); }
     else { const p = Math.floor((q.left + pos() + 1) / W); if (p !== page) show(p, smooth); }
   }
@@ -79,7 +80,7 @@
   function place(b, o) { const r = range(b, o, b, o + 1); if (r) top(r); report(); }
 
   // Точне відновлення позиції: рядок стає першим на екрані.
-  function top(r) { if (scroll) { const q = r.getClientRects()[0] || r.getBoundingClientRect(); setPos(Math.max(0, q.top + pos())); } else reveal(r); }
+  function top(r) { if (scroll) { const l = r.getClientRects(), q = l[l.length - 1] || r.getBoundingClientRect(); setPos(Math.max(0, q.top + pos())); } else reveal(r, false, true); }
 
   const api = window.R = {
     start(o) {

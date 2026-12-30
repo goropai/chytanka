@@ -160,6 +160,8 @@ fun SettingsScreen(back: () -> Unit) {
             }
             Text("Ключі зберігаються на телефоні в зашифрованому вигляді й надсилаються лише обраному сервісу. На безкоштовному тарифі Google може використовувати надіслані тексти для вдосконалення своїх продуктів.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Toggle("Телефон перекладає те, від чого відмовився ШІ", s.offlineFallback, "Стосується лише окремих фрагментів, які модель відмовилася перекладати. Без цього вони лишаться мовою оригіналу. Коли скінчиться квота або зникне зв'язок, застосунок запитає, як продовжити.") { v -> app.prefs.update { it.copy(offlineFallback = v) } }
+            head("Читання")
+            Toggle("Показувати сторінки Змісту та Про книгу в тексті", s.servicePages, "Обкладинка, вихідні дані, подяки й друкований зміст. Коли вимкнено, вони доступні за кнопкою «Зміст» і не озвучуються") { v -> app.prefs.update { it.copy(servicePages = v) } }
             head("Читання вголос"); VoiceSheet(s.target, Modifier)
             head("Вигляд застосунку"); Choice(listOf("system" to "Як у системі", "light" to "Світлий", "dark" to "Темний"), s.appDark) { v -> app.prefs.update { it.copy(appDark = v) } }
             head("Оновлення"); Text("Версія ${BuildConfig.VERSION_NAME}")

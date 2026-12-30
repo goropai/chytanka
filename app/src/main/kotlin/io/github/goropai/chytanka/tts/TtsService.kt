@@ -28,6 +28,7 @@ import io.github.goropai.chytanka.app
 import io.github.goropai.chytanka.core.book.Chapter
 import io.github.goropai.chytanka.core.book.EpubBook
 import io.github.goropai.chytanka.core.book.chapter
+import io.github.goropai.chytanka.core.book.Spoken
 import io.github.goropai.chytanka.core.book.guessLanguage
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -120,7 +121,7 @@ class TtsService : Service() {
         try {
             if (path != file || book == null) {
                 book?.close(); book = null
-                book = withContext(Dispatchers.IO) { EpubBook(File(path)) }; file = path
+                book = withContext(Dispatchers.IO) { EpubBook(File(path)).also { it.showAll = app.prefs.now.servicePages; it.hidden } }; file = path
             }
             bookId = id
             load(chapter); current = sentences.indexOfFirst { it.block > block || it.block == block && it.end > offset }.coerceAtLeast(0)
@@ -172,7 +173,7 @@ class TtsService : Service() {
     /** Тримаємо в черзі кілька речень, щоб між ними не було пауз. */
     private fun fill() {
         if (!playing) return
-        while (queued < sentences.size && queued < current + 4) { tts?.speak(sentences[queued].text, TextToSpeech.QUEUE_ADD, Bundle(), "$generation:$queued"); queued++ }
+        while (queued < sentences.size && queued < current + 4) { tts?.speak(Spoken.text(sentences[queued].text, language), TextToSpeech.QUEUE_ADD, Bundle(), "$generation:$queued"); queued++ }
     }
 
     private fun nextChapter() {
@@ -180,6 +181,7 @@ class TtsService : Service() {
             val b = book ?: return@launch
             var n = chapterIndex + 1
             while (n < b.spine.size) {
+                if (n in b.hidden) { n++; continue }
                 load(n); current = 0
                 if (sentences.isNotEmpty()) { if (playing) begin() else publish(); return@launch }
                 n++
@@ -193,7 +195,7 @@ class TtsService : Service() {
             val b = book ?: return@launch
             generation++; tts?.stop()
             var n = chapterIndex + d
-            while (n in b.spine.indices) { load(n); current = 0; if (sentences.isNotEmpty()) break; n += d }
+            while (n in b.spine.indices) { if (n in b.hidden) { n += d; continue }; load(n); current = 0; if (sentences.isNotEmpty()) break; n += d }
             if (playing) begin() else publish()
         }
     }

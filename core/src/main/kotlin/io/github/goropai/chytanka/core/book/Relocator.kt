@@ -42,7 +42,8 @@ class Relocator(old: EpubBook, new: EpubBook) {
         return null
     }
 
-    fun move(p: Place): Place? = a.index(p)?.let(::find)?.let { b.place(it, false) }
+    /** Якщо самого уривка вже немає (зміст перенесено з тексту), беремо найближчий наступний. */
+    fun move(p: Place): Place? = a.index(p)?.let { from -> (0..60).firstNotNullOfOrNull { k -> (from + k * 100).takeIf { it < a.letters.length }?.let(::find) } }?.let { b.place(it, false) }
 
     /** Уривок від [from] до [to]. */
     fun move(from: Place, to: Place): Pair<Place, Place>? {

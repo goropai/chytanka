@@ -17,7 +17,16 @@ data class Book(
     val missing: Boolean = false, val trashed: Boolean = false, val scanned: Boolean = false,
     /** Для PDF: сторінка оригіналу та чи відкрито книгу в режимі тексту. */
     val page: Int = 0, val textMode: Boolean = false,
-)
+    /** Назву й авторів вказав користувач: перегляд файлів їх більше не змінює. */
+    @ColumnInfo(defaultValue = "0") val named: Boolean = false,
+) {
+    /** Дочитано до кінця або позначено вручну: у багатьох книгах після тексту йдуть примітки, які не гортають. toRead лишився від давнього розділу. */
+    val finished get() = haveRead || progress >= .995f
+    val stage get() = when { finished -> Stage.DONE; progress > 0 -> Stage.READING; else -> Stage.WANT }
+}
+
+/** Частини «Вибраного»; визначаються самі за місцем читання. */
+enum class Stage(val title: String) { WANT("Хочу прочитати"), READING("Читаю"), DONE("Прочитано") }
 
 @Entity(foreignKeys = [ForeignKey(Book::class, ["id"], ["bookId"], ForeignKey.CASCADE)], indices = [Index("bookId")])
 data class Bookmark(@PrimaryKey(autoGenerate = true) val id: Long = 0, val bookId: Long, val chapter: Int, val block: Int, val offset: Int, val text: String, val created: Long)
@@ -69,8 +78,9 @@ interface Books {
     @Insert(onConflict = OnConflictStrategy.IGNORE) suspend fun insert(b: Book): Long
     @Update suspend fun update(b: Book)
     @Query("UPDATE Book SET missing = :missing WHERE id = :id") suspend fun missing(id: Long, missing: Boolean)
-    @Query("UPDATE Book SET title=:title, author=:author, series=:series, seriesIndex=:index, language=:lang, description=:description, cover=:cover, scanned=1 WHERE id=:id")
+    @Query("UPDATE Book SET title=CASE WHEN named THEN title ELSE :title END, author=CASE WHEN named THEN author ELSE :author END, series=:series, seriesIndex=:index, language=:lang, description=:description, cover=:cover, scanned=1 WHERE id=:id")
     suspend fun meta(id: Long, title: String, author: String, series: String?, index: String?, lang: String?, description: String?, cover: String?)
+    @Query("UPDATE Book SET title=:title, author=:author, named=:named WHERE id=:id") suspend fun name(id: Long, title: String, author: String, named: Boolean)
     @Query("UPDATE Book SET chapter=:chapter, block=:block, offset=:offset, progress=:progress, opened=:time WHERE id=:id")
     suspend fun position(id: Long, chapter: Int, block: Int, offset: Int, progress: Float, time: Long)
     @Query("UPDATE Book SET page=:page, progress=:progress, opened=:time WHERE id=:id") suspend fun page(id: Long, page: Int, progress: Float, time: Long)
@@ -118,10 +128,16 @@ interface Books {
     @Query("DELETE FROM Translation WHERE id=:id") suspend fun deleteTranslation(id: Long)
 }
 
-@Database(entities = [Book::class, Bookmark::class, Quote::class, Shelf::class, ShelfBook::class, AudioBook::class, Translation::class], version = 2, exportSchema = false)
+@Database(entities = [Book::class, Bookmark::class, Quote::class, Shelf::class, ShelfBook::class, AudioBook::class, Translation::class], version = 4, exportSchema = false)
 abstract class Db : RoomDatabase() {
     abstract fun books(): Books
     companion object { fun open(c: Context) = Room.databaseBuilder(c, Db::class.java, "library.db").addMigrations(object : Migration(1, 2) {
         override fun migrate(db: SupportSQLiteDatabase) { db.execSQL("ALTER TABLE Translation ADD COLUMN llm TEXT"); db.execSQL("ALTER TABLE Translation ADD COLUMN resumeAt INTEGER") }
+    }, object : Migration(2, 3) {
+        // «Хочу прочитати» і «Прочитано» стали частинами «Вибраного»: книги з них не мають зникнути.
+        override fun migrate(db: SupportSQLiteDatabase) { db.execSQL("UPDATE Book SET favorite = 1, toRead = 0 WHERE toRead = 1 OR haveRead = 1") }
+    }, object : Migration(3, 4) {
+        // Назвою PDF раніше ставало ім'я файлу: такі книги переглядаємо ще раз.
+        override fun migrate(db: SupportSQLiteDatabase) { db.execSQL("ALTER TABLE Book ADD COLUMN named INTEGER NOT NULL DEFAULT 0"); db.execSQL("UPDATE Book SET scanned = 0 WHERE format = 'pdf'") }
     }).build() }
 }

@@ -63,7 +63,7 @@ object Converters {
         }.getOrElse { String(data, Charset.forName("windows-1251")) }
     }
 
-    private val chapterLine = Regex("(?i)^(глава|розділ|частина|часть|chapter|part|пролог|епілог|эпилог|prologue|epilogue)(\\s.{0,80})?$")
+    private val chapterLine = Regex("^(глава|розділ|частина|часть|chapter|part|пролог|епілог|эпилог|prologue|epilogue)(\\s.{0,80})?$", RegexOption.IGNORE_CASE)
 
     fun text(text: String, source: File, out: File) {
         val lines = text.replace("\r\n", "\n").replace('\r', '\n').split('\n')
@@ -78,9 +78,25 @@ object Converters {
             }
         } else lines.filter { it.isNotBlank() }.mapTo(paras) { it.trim() }
         EpubWriter(out.outputStream(), BookMetadata(source.nameWithoutExtension, language = guessLanguage(text))).run {
-            sections(paras.map { if (chapterLine.matches(it)) "h2" to esc(it) else "p" to esc(it) })
+            val (listed, names) = contents(paras)
+            sections(paras.mapIndexed { i, it -> if (i in listed) "toc" to esc(it) else if (chapterLine.matches(it) || ContentsFinder.norm(it) in names) "h2" to esc(it) else "p" to esc(it) })
             finish()
         }
+    }
+
+    /** Зміст на початку тексту: рядки після слова «Зміст», які далі повторюються як назви розділів. */
+    private fun contents(paras: List<String>): Pair<IntRange, Set<String>> {
+        val none = IntRange.EMPTY to emptySet<String>()
+        val at = paras.withIndex().firstOrNull { (i, t) -> ContentsFinder.isTitle(t) && i < 200 }?.index ?: return none
+        fun key(s: String) = ContentsFinder.norm(s.replace(Regex("[\\s.…·]*\\d{1,4}\\s*$"), "").ifBlank { s })
+        val count = HashMap<String, Int>(); paras.drop(at + 1).forEach { if (it.length < 200) count.merge(ContentsFinder.norm(it), 1, Int::plus) }
+        val names = LinkedHashSet<String>(); var last = at; var misses = 0
+        for (i in at + 1 until minOf(paras.size, at + 600)) {
+            val k = key(paras[i]); if (k in names) break
+            val same = k == ContentsFinder.norm(paras[i])
+            if (k.isNotEmpty() && paras[i].length < 200 && (count[k] ?: 0) >= (if (same) 2 else 1)) { names += k; last = i; misses = 0 } else if (++misses > 2) break
+        }
+        return if (names.size < 3) none else at..last to names
     }
 
     fun markdown(text: String, source: File, out: File) {
@@ -167,13 +183,19 @@ object Converters {
     fun EpubWriter.sections(blocks: List<Pair<String, String>>) {
         val cur = StringBuilder(); var title: String? = null; var depth = 0; var bodies = 0
         fun flush() { if (cur.isNotEmpty()) chapter(title, cur.toString(), depth); cur.clear(); bodies = 0; title = null }
+        val listed = StringBuilder()
+        fun list() { if (listed.isNotEmpty()) { chapter(null, listed.toString(), 0, "toc0001.xhtml"); listed.clear() } }
         for ((tag, inner) in blocks) {
+            // Друкований зміст - в окремий файл, який читалка типово не показує.
+            if (tag == "toc") { flush(); listed.append("<p>$inner</p>"); continue }
+            list()
             val split = tag == "h1" || tag == "h2"
             if ((split && bodies > 0) || cur.length > 400_000) flush()
             if (split && title == null) { title = Jsoup.parse(inner).text().take(200); depth = if (tag == "h1") 0 else 1 }
             if (!split) bodies++
             cur.append(if (tag.isEmpty()) inner else "<$tag>$inner</$tag>")
         }
+        list()
         flush()
     }
 }
@@ -354,9 +376,12 @@ internal object Docx {
                 }
                 append("</table>")
             }
+            // Автоматичний зміст Word: у книзі його замінює розділ «Зміст», побудований із тих самих заголовків.
+            fun listed(p: Element) = styles[p.byLocal("pstyle").firstOrNull()?.attr("w:val")]?.byLocal("name")?.firstOrNull()?.attr("w:val").orEmpty().lowercase().let { Regex("toc (\\d|heading)").matches(it) }
+            val headed = doc.byLocal("p").count { !listed(it) && heading(it) > 0 } >= 2
             fun walk(e: Element) {
                 for (c in e.children()) when (c.local()) {
-                    "p" -> para(c).let { if (it.second.isNotBlank()) blocks += it }
+                    "p" -> if (headed && listed(c)) para(c).second.let { if (it.isNotBlank()) blocks += "toc" to it } else para(c).let { if (it.second.isNotBlank()) blocks += it }
                     "tbl" -> blocks += "" to table(c)
                     "sdt", "sdtcontent", "ins" -> walk(c)
                 }

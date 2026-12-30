@@ -35,7 +35,7 @@ fun OcrScreen(id: Long, back: () -> Unit, read: () -> Unit, settings: () -> Unit
     val context = LocalContext.current; val app = context.app; val scope = rememberCoroutineScope(); val s by app.prefs.flow.collectAsStateWithLifecycle()
     val running by OcrService.state.collectAsStateWithLifecycle(); val mine = running?.takeIf { it.bookId == id }
     var book by remember { mutableStateOf<Book?>(null) }; var job by remember { mutableStateOf<ScanJob?>(null) }; var ready by remember { mutableIntStateOf(0) }; var loaded by remember { mutableStateOf(false) }
-    var pages by remember { mutableStateOf<Pair<List<Int>, Int>?>(null) }; var error by remember { mutableStateOf<String?>(null) }; var again by remember { mutableStateOf(false) }; var starting by remember { mutableStateOf(false) }
+    var pages by remember { mutableStateOf<Pair<List<Int>, Int>?>(null) }; var error by remember { mutableStateOf<String?>(null) }; var again by remember { mutableStateOf(false) }; var starting by remember { mutableStateOf(false) }; var remove by remember { mutableStateOf(false) }
     val checking by app.library.converting.collectAsStateWithLifecycle()
     LaunchedEffect(id, mine == null) { val b = app.dao.get(id); book = b; if (b != null) withContext(Dispatchers.IO) { val st = OcrStore(context, b); val j = st.job; val n = j?.let(st::ready) ?: 0; withContext(Dispatchers.Main) { job = j; ready = n; loaded = true; if (mine != null || j?.message != null) starting = false } } }
     // Служба може зупинитися ще до першої сторінки, наприклад без інтернету: тоді причину видно лише у файлі завдання.
@@ -69,6 +69,10 @@ fun OcrScreen(id: Long, back: () -> Unit, read: () -> Unit, settings: () -> Unit
         job = OcrStore(context, b).job; again = false; OcrService.start(context, id)
     } }
 
+    if (remove) AlertDialog({ remove = false }, title = { Text("Видалити розпізнаний текст?") }, text = { Text("Файл PDF і закладки залишаться. Щоб знову читати книгу як текст, її треба буде розпізнати ще раз.") },
+        confirmButton = { TextButton({ remove = false; scope.launch { book?.let { b -> withContext(Dispatchers.IO) { OcrStore(context, b).clear() }; app.dao.textMode(id, false) }; again = false; ready = 0; job = null } }) { Text("Видалити") } },
+        dismissButton = { TextButton({ remove = false }) { Text("Скасувати") } })
+
     Scaffold(topBar = { TopAppBar({ Text("Розпізнавання тексту") }, navigationIcon = { IconButton(back) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Назад") } }) }) { pad ->
         Column(Modifier.padding(pad).fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp, 4.dp, 20.dp, 40.dp)) {
             book?.let { Text(it.title, style = MaterialTheme.typography.titleMedium) }; val j = job
@@ -96,11 +100,13 @@ fun OcrScreen(id: Long, back: () -> Unit, read: () -> Unit, settings: () -> Unit
                     if (j.replaced > 0) Text("Сторінок, які ШІ відмовився читати й розпізнав сам телефон: ${j.replaced}.", style = MaterialTheme.typography.bodySmall)
                     Text("Розпізнавання може помилятися. Оригінал завжди доступний у режимі сторінок PDF.", Modifier.padding(top = 6.dp), style = MaterialTheme.typography.bodySmall)
                     Row(Modifier.padding(top = 16.dp), Arrangement.spacedBy(8.dp)) { Button({ scope.launch { app.dao.textMode(id, true); read() } }) { Text("Читати") }; OutlinedButton({ again = true }) { Text("Розпізнати наново") } }
+                    TextButton({ remove = true }, Modifier.padding(top = 4.dp)) { Text("Видалити розпізнаний текст") }
                 }
                 else -> {
                     Text("Розпізнано сторінок: $ready з ${j.pages.size}", Modifier.padding(top = 16.dp)); LinearProgressIndicator({ ready.toFloat() / j.pages.size }, Modifier.fillMaxWidth().padding(vertical = 12.dp))
                     j.message?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                     Row(Modifier.padding(top = 8.dp), Arrangement.spacedBy(8.dp)) { Button({ launch(false) }) { Text("Продовжити") }; TextButton({ again = true }) { Text("Почати спочатку") } }
+                    TextButton({ remove = true }) { Text("Видалити розпізнане") }
                     choices(j.pages.size - ready)
                 }
             }

@@ -59,7 +59,7 @@ fun PdfScreen(id: Long, onClose: () -> Unit, onText: () -> Unit) {
         val d = doc
         if (d == null) { if (error != null) Column(Modifier.align(Alignment.Center).padding(32.dp)) { Text(error!!); TextButton(onClose) { Text("Назад") } } else CircularProgressIndicator(Modifier.align(Alignment.Center)); return@Box }
         val list = rememberLazyListState(book!!.page.coerceIn(0, d.count - 1)); var zoom by remember { mutableFloatStateOf(1f) }; val sideways = rememberScrollState()
-        LaunchedEffect(list) { snapshotFlow { list.firstVisibleItemIndex }.distinctUntilChanged().collect { p -> app.dao.page(id, p, (p + 1f) / d.count, System.currentTimeMillis()) } }
+        LaunchedEffect(list) { snapshotFlow { list.firstVisibleItemIndex to (list.layoutInfo.visibleItemsInfo.isNotEmpty() && !list.canScrollForward) }.distinctUntilChanged().collect { (p, end) -> app.dao.page(id, p, if (end) 1f else (p + 1f) / d.count, System.currentTimeMillis()) } }
         LaunchedEffect(Unit) { Keys.page.collect { x -> list.animateScrollBy(x * list.layoutInfo.viewportSize.height * .9f) } }
         DisposableEffect(s.volumeKeys) { Keys.active = s.volumeKeys; onDispose { Keys.active = false } }
         BoxWithConstraints(Modifier.fillMaxSize().pointerInput(Unit) { awaitEachGesture {

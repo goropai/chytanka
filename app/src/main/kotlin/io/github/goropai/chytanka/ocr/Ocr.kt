@@ -99,7 +99,49 @@ class OcrStore(c: Context, val book: Book) {
         return list.map { it.first }.zip(ScanLayout.pages(list.map { it.second }) { f -> File(dir, f).takeIf { it.exists() }?.readBytes() }).toMap()
     }
 
+    /** Перші сторінки рядками з кеглем: блоки від ШІ теж стають рядками, заголовки - більшими. */
+    fun head(count: Int): Map<Int, PdfPageText> = (0 until count).filter(::has).associateWith { n -> val p = json.decodeFromString(ScanPage.serializer(), page(n).readText())
+        val rows = p.blocks?.mapIndexed { i, b -> val t = org.jsoup.Jsoup.parseBodyFragment(b.html).text(); PdfLine(t, 60f, 60f + i * 20, 400f, if (b.type == "heading") 24f - b.level * 3 else 11f, bold = false, mono = false) }
+        PdfPageText(rows ?: p.lines.map { PdfLine(it.text, it.x, it.y, it.right, it.size, bold = false, mono = false) }, emptyList(), p.width, p.height) }
+
     private fun write(f: File, data: ByteArray) { val part = File(f.path + ".part"); part.writeBytes(data); if (!part.renameTo(f)) throw IOException("Не вдалося записати ${f.name}") }
+}
+
+/** Читає написи на обкладинці й титулі скана, коли дані мови вже є на телефоні; заради назви їх не завантажуємо. */
+object OcrHead {
+    private val one = Mutex()
+    suspend fun read(c: Context, file: File, pages: List<Int>): Map<Int, PdfPageText> = one.withLock { withContext(Dispatchers.Default) {
+        // Модель обираємо за літерами в імені файлу.
+        val t = file.name.lowercase(); val order = when { t.any { it in "ыэъё" } -> listOf("ru", "en"); t.any { it in "іїєґ" } -> listOf("uk", "en"); t.any { it in 'а'..'я' } -> listOf("ru", "uk", "en"); else -> listOf("en", "uk", "ru") }
+        val have = order.filter { TessData.missingMb(c, listOf(it)) == 0L }; if (have.isEmpty()) return@withContext emptyMap()
+        val names = TessData.prepare(c, have.take(3)); val tess = TessBaseAPI()
+        try {
+            if (!tess.init(c.filesDir.path, names, TessBaseAPI.OEM_LSTM_ONLY)) return@withContext emptyMap()
+            tess.setPageSegMode(TessBaseAPI.PageSegMode.PSM_AUTO)
+            ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { fd -> PdfRenderer(fd).use { pdf -> pages.filter { it < pdf.pageCount }.associateWith { n ->
+                ensureActive(); val shot = shoot(pdf, n)
+                try { PdfPageText(ScanLayout.plain(words(tess, shot.luma(), shot.bitmap.width, shot.bitmap.height, shot.scale * 72), shot.scale * 72), emptyList(), shot.width, shot.height) } finally { shot.bitmap.recycle() }
+            } } }
+        } finally { tess.recycle() }
+    } }
+    fun cover(file: File): ByteArray = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { fd -> PdfRenderer(fd).use { pdf -> val s = shoot(pdf, 0); try { s.jpeg(null, 1400) } finally { s.bitmap.recycle() } } }
+}
+
+private fun shoot(pdf: PdfRenderer, n: Int) = pdf.openPage(n).use { p ->
+    // 300 точок на дюйм; у деяких сканах розмір сторінки записано в пікселях, тому довший бік обмежуємо.
+    val long = max(p.width, p.height).toFloat(); val points = if (long > 1300) 842f else long; val side = min(3300f, points / 72 * 300)
+    val b = Bitmap.createBitmap(max(1, (p.width / long * side).toInt()), max(1, (p.height / long * side).toInt()), Bitmap.Config.ARGB_8888); b.eraseColor(-1)
+    p.render(b, null, null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT); Shot(b, side / points)
+}
+
+private fun words(t: TessBaseAPI, luma: ByteArray, w: Int, h: Int, dpi: Float): List<List<ScanWord>> {
+    t.setImage(luma, w, h, 1, w); t.setVariable("user_defined_dpi", dpi.toInt().toString()); t.getUTF8Text()
+    val out = ArrayList<ArrayList<ScanWord>>(); val i = t.resultIterator
+    if (i != null) { i.begin(); do {
+        if (out.isEmpty() || i.isAtBeginningOf(RIL_TEXTLINE)) out += ArrayList<ScanWord>()
+        val r = i.getBoundingRect(RIL_WORD); i.getUTF8Text(RIL_WORD)?.let { out.last() += ScanWord(it, i.confidence(RIL_WORD), r.left, r.top, r.right, r.bottom) }
+    } while (i.next(RIL_WORD)); i.delete() }
+    return out
 }
 
 /** Сторінка у вигляді знімка: [scale] - пікселів на пункт, пункти зведено до розміру звичайного аркуша. */
@@ -136,7 +178,7 @@ class OcrRunner(private val c: Context, private val store: OcrStore, private val
             ParcelFileDescriptor.open(File(store.book.path), ParcelFileDescriptor.MODE_READ_ONLY).use { fd -> PdfRenderer(fd).use { pdf ->
                 val queue = Channel<Int>(Channel.UNLIMITED); todo.forEach { queue.trySend(it) }; queue.close(); val one = Mutex()
                 coroutineScope { repeat(workers) { launch(Dispatchers.Default) { for (n in queue) {
-                    val shot = one.withLock { render(pdf, n) }
+                    val shot = one.withLock { shoot(pdf, n) }
                     try { store.save(n, if (ai == null) onDevice(job, n, shot) else byModel(ai, job, n, shot)) } finally { shot.bitmap.recycle() }
                     onProgress(null)
                 } } } }
@@ -146,13 +188,6 @@ class OcrRunner(private val c: Context, private val store: OcrStore, private val
     }
 
     private fun deviceWorkers() = if (c.getSystemService(android.app.ActivityManager::class.java).isLowRamDevice) 1 else min(3, max(1, Runtime.getRuntime().availableProcessors() / 2))
-
-    private fun render(pdf: PdfRenderer, n: Int) = pdf.openPage(n).use { p ->
-        // 300 точок на дюйм; у деяких сканах розмір сторінки записано в пікселях, тому довший бік обмежуємо.
-        val long = max(p.width, p.height).toFloat(); val points = if (long > 1300) 842f else long; val side = min(3300f, points / 72 * 300)
-        val b = Bitmap.createBitmap(max(1, (p.width / long * side).toInt()), max(1, (p.height / long * side).toInt()), Bitmap.Config.ARGB_8888); b.eraseColor(-1)
-        p.render(b, null, null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT); Shot(b, side / points)
-    }
 
     private suspend fun tools(job: ScanJob, count: Int): Channel<TessBaseAPI> = lock.withLock {
         tess ?: Channel<TessBaseAPI>(count).also { pool ->
@@ -170,29 +205,25 @@ class OcrRunner(private val c: Context, private val store: OcrStore, private val
     }
 
     private suspend fun onDevice(job: ScanJob, n: Int, shot: Shot): ScanPage {
-        val pool = tools(job, 1); val luma = shot.luma(); val w = shot.bitmap.width; val h = shot.bitmap.height; val dpi = shot.scale * 72
+        val pool = tools(job, 1); val luma = shot.luma(); val w = shot.bitmap.width; val h = shot.bitmap.height; val dpi = shot.scale * 72; val leaders = ScanLayout.leaders(luma, w, h, dpi)
         val t = pool.receive()
         val lines = try {
-            t.setImage(luma, w, h, 1, w); t.setVariable("user_defined_dpi", dpi.toInt().toString()); t.getUTF8Text()
-            val out = ArrayList<ArrayList<ScanWord>>(); val i = t.resultIterator
-            if (i != null) { i.begin(); do {
-                if (out.isEmpty() || i.isAtBeginningOf(RIL_TEXTLINE)) out += ArrayList<ScanWord>()
-                val r = i.getBoundingRect(RIL_WORD); i.getUTF8Text(RIL_WORD)?.let { out.last() += ScanWord(it, i.confidence(RIL_WORD), r.left, r.top, r.right, r.bottom) }
-            } while (i.next(RIL_WORD)); i.delete() }
+            val out = words(t, luma, w, h, dpi)
             strict[t]?.let { reread(it, out, luma, w, h) } ?: out
         } finally { t.clear(); pool.trySend(t) }
-        val found = ScanLayout.analyze(luma, w, h, dpi, lines)
+        val found = ScanLayout.analyze(luma, w, h, dpi, lines, leaders)
         return ScanPage(shot.width, shot.height, found.lines, found.pictures.mapIndexed { k, b -> ScanPicture(cut(n, k, shot, b), b.top / shot.scale) })
     }
 
     private fun reread(t: TessBaseAPI, lines: List<List<ScanWord>>, luma: ByteArray, w: Int, h: Int): List<List<ScanWord>> {
         var ready = false
-        return try { lines.map { l -> val texts = l.map { it.text }; l.map { x ->
-            if (!ScanLayout.doubtful(x.text, texts)) return@map x
+        return try { lines.mapIndexed { row, l -> val texts = l.map { it.text }; val around = (max(0, row - 1)..min(lines.lastIndex, row + 1)).flatMap { k -> lines[k].map { it.text } }; l.map { x ->
+            val strange = ScanLayout.strange(x.text, x.conf, around); if (!strange && !ScanLayout.doubtful(x.text, texts)) return@map x
             if (!ready) { t.setImage(luma, w, h, 1, w); ready = true }
             val m = (x.bottom - x.top) / 6; val left = max(0, x.left - m); val top = max(0, x.top - m)
             t.setRectangle(left, top, min(w, x.right + m) - left, min(h, x.bottom + m) - top); val again = t.getUTF8Text().orEmpty().trim()
-            if (t.meanConfidence() < 50 || again.any(Char::isWhitespace)) x else ScanWord(ScanLayout.second(x.text, again), x.conf, x.left, x.top, x.right, x.bottom)
+            val sure = t.meanConfidence()
+            if (sure < 50 || again.any(Char::isWhitespace)) x else if (strange) { if (sure >= (if (x.text.any(Char::isLowerCase)) 88 else 70) && sure > x.conf + 10 && again.any { it in 'Ѐ'..'ӿ' }) ScanWord(again, sure.toFloat(), x.left, x.top, x.right, x.bottom) else x } else ScanWord(ScanLayout.second(x.text, again), x.conf, x.left, x.top, x.right, x.bottom)
         } } } finally { if (ready) t.clear() }
     }
 
@@ -258,6 +289,7 @@ class OcrService : Service() {
         val total = job.pages.size; running.value = OcrState(id, store.ready(job), total); show(b.title, id, store.ready(job), total)
         val text = try {
             withContext(Dispatchers.IO) { store.job = job.copy(message = null); OcrRunner(this@OcrService, store) { note -> val n = store.ready(job); running.value = OcrState(id, n, total, note); scope.launch { show(b.title, id, n, total) } }.run(job) }
+            app.scope.launch { app.library.refresh(id) }
             "Текст розпізнано, книгу можна читати й перекладати"
         } catch (e: CancellationException) { throw e } catch (e: Throwable) {
             val why = e.message ?: e.javaClass.simpleName; withContext(Dispatchers.IO) { store.job?.let { store.job = it.copy(message = why) } }; "Розпізнавання зупинено: $why"

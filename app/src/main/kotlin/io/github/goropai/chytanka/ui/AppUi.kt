@@ -12,6 +12,7 @@ import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
@@ -42,6 +43,7 @@ import coil3.compose.AsyncImage
 import io.github.goropai.chytanka.app
 import io.github.goropai.chytanka.core.translate.Prompts
 import io.github.goropai.chytanka.data.*
+import io.github.goropai.chytanka.translate.Engines
 import io.github.goropai.chytanka.update.UpdateState
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -57,8 +59,8 @@ sealed interface Route {
 }
 
 enum class Section(val title: String, val icon: ImageVector) {
-    READING("Читаю зараз", Icons.AutoMirrored.Filled.MenuBook), ALL("Книги та документи", Icons.AutoMirrored.Filled.LibraryBooks), AUDIO("Аудіокниги", Icons.Default.Headphones), FAVORITE("Вибране", Icons.Default.Star), TO_READ("Хочу прочитати", Icons.Default.Schedule),
-    HAVE_READ("Прочитано", Icons.Default.DoneAll), AUTHORS("Автори", Icons.Default.Person), SERIES("Серії", Icons.Default.Layers), SHELVES("Добірки", Icons.Default.CollectionsBookmark), FORMATS("Формати", Icons.Default.Description),
+    READING("Читаю зараз", Icons.AutoMirrored.Filled.MenuBook), ALL("Книги та документи", Icons.AutoMirrored.Filled.LibraryBooks), AUDIO("Аудіокниги", Icons.Default.Headphones), FAVORITE("Вибране", Icons.Default.Star),
+    AUTHORS("Автори", Icons.Default.Person), SERIES("Серії", Icons.Default.Layers), SHELVES("Добірки", Icons.Default.CollectionsBookmark), FORMATS("Формати", Icons.Default.Description),
     FOLDERS("Теки", Icons.Default.Folder), QUOTES("Цитати", Icons.Default.FormatQuote), TRASH("Кошик", Icons.Default.Delete),
 }
 
@@ -116,7 +118,7 @@ private fun Home(jump: Section?, jumped: () -> Unit, go: (Route) -> Unit) {
     val quotes by remember { app.dao.allQuotes() }.collectAsStateWithLifecycle(emptyList()); val jobs by remember { app.dao.translations() }.collectAsStateWithLifecycle(emptyList())
     val audio by remember { app.dao.audio() }.collectAsStateWithLifecycle(null)
     val scanning by app.library.scanning.collectAsStateWithLifecycle()
-    var sectionName by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(Section.READING.name) }; val section = Section.valueOf(sectionName)
+    var sectionName by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(Section.READING.name) }; val section = Section.entries.firstOrNull { it.name == sectionName } ?: Section.READING
     var group by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf<String?>(null) }; var query by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf<String?>(null) }
     LaunchedEffect(jump) { if (jump != null) { sectionName = jump.name; group = null; query = null; jumped() } }
     var menuFor by remember { mutableStateOf<Book?>(null) }; var sortMenu by remember { mutableStateOf(false) }; var newShelf by remember { mutableStateOf(false) }
@@ -138,7 +140,7 @@ private fun Home(jump: Section?, jumped: () -> Unit, go: (Route) -> Unit) {
     val list = remember(all, section, group, query, s.sort, links, shelves) {
         val q = query?.trim().orEmpty()
         val base = if (q.isNotEmpty()) live.filter { q.lowercase() in it.title.lowercase() || q.lowercase() in it.author.lowercase() || q.lowercase() in it.path.lowercase() } else when (section) {
-            Section.READING -> live.filter { it.opened > 0 && !it.haveRead }; Section.FAVORITE -> live.filter { it.favorite }; Section.TO_READ -> live.filter { it.toRead }; Section.HAVE_READ -> live.filter { it.haveRead }
+            Section.READING -> live.filter { it.opened > 0 && !it.finished }; Section.FAVORITE -> live.filter { it.favorite }
             Section.TRASH -> all.filter { it.trashed }; else -> if (grouped) live.filter { group in groups(it) } else live
         }
         when { section == Section.READING && q.isEmpty() -> base.sortedByDescending { it.opened }; section == Section.SERIES -> base.sortedWith(compareBy({ it.seriesIndex?.toFloatOrNull() ?: 9999f }, { it.title }))
@@ -146,12 +148,16 @@ private fun Home(jump: Section?, jumped: () -> Unit, go: (Route) -> Unit) {
             else -> base.sortedWith(compareByDescending<Book> { it.opened }.thenByDescending { it.added }.thenBy { it.title }) }
     }
 
+    val staged = section == Section.FAVORITE && query.isNullOrBlank()
+    // У «Вибраному» книги йдуть частинами; порожні частини не показуємо.
+    val parts: List<Pair<Stage?, List<Book>>> = if (staged) Stage.entries.map { st -> st to list.filter { it.stage == st } }.filter { it.second.isNotEmpty() } else listOf(null to list)
+
     ModalNavigationDrawer({
         ModalDrawerSheet(Modifier.widthIn(max = 320.dp)) { Column(Modifier.verticalScroll(rememberScrollState()).padding(12.dp)) {
             Text("Читанка", Modifier.padding(16.dp), style = MaterialTheme.typography.headlineSmall)
             @Composable fun item(title: String, icon: ImageVector, selected: Boolean, badge: Int?, click: () -> Unit) = NavigationDrawerItem({ Text(title) }, selected, { scope.launch { drawer.close(); click() } }, icon = { Icon(icon, null) }, badge = { if (badge != null && badge > 0) Text("$badge") })
             Section.entries.filter { it != Section.TRASH }.forEach { x ->
-                item(x.title, x.icon, x == section, when (x) { Section.READING -> live.count { it.opened > 0 && !it.haveRead }; Section.ALL -> live.size; Section.FAVORITE -> live.count { it.favorite }; Section.TO_READ -> live.count { it.toRead }; Section.HAVE_READ -> live.count { it.haveRead }; Section.QUOTES -> quotes.size; Section.AUDIO -> audio?.size; else -> null }) { sectionName = x.name; group = null; query = null }
+                item(x.title, x.icon, x == section, when (x) { Section.READING -> live.count { it.opened > 0 && !it.finished }; Section.ALL -> live.size; Section.FAVORITE -> live.count { it.favorite }; Section.QUOTES -> quotes.size; Section.AUDIO -> audio?.size; else -> null }) { sectionName = x.name; group = null; query = null }
             }
             HorizontalDivider(Modifier.padding(vertical = 8.dp))
             item("Переклади", Icons.Default.Translate, false, jobs.size) { go(Route.Translations) }
@@ -184,10 +190,10 @@ private fun Home(jump: Section?, jumped: () -> Unit, go: (Route) -> Unit) {
                         LazyColumn { if (gs.isEmpty()) item { Empty("Поки порожньо") }; items(gs) { (g, n) -> ListItem({ Text(if (section == Section.FOLDERS) File(g).name else g) }, Modifier.clickable { group = g }, leadingContent = { Icon(section.icon, null) }, supportingContent = if (section == Section.FOLDERS) { { Text(g, maxLines = 1, overflow = TextOverflow.StartEllipsis) } } else null,
                             trailingContent = { Row(verticalAlignment = Alignment.CenterVertically) { Text("$n"); if (section == Section.SHELVES) IconButton({ shelves.firstOrNull { it.name == g }?.let { sh -> scope.launch { app.dao.delete(sh) } } }) { Icon(Icons.Default.Delete, "Видалити добірку") } } }) } }
                     }
-                    list.isEmpty() -> if (every != null) Empty(when { query != null -> "Нічого не знайдено"; section == Section.READING -> "Відкрийте книгу, і вона з'явиться тут"; else -> "Поки порожньо" })
-                    s.grid -> LazyVerticalGrid(GridCells.Adaptive(112.dp), contentPadding = PaddingValues(12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) { items(list, { it.id }) { b ->
-                        Column(Modifier.combinedClickable(onLongClick = { menuFor = b }, onClick = { go(open(b)) })) { Cover(b, Modifier.fillMaxWidth().aspectRatio(.68f)); if (b.progress > 0) LinearProgressIndicator({ b.progress }, Modifier.fillMaxWidth()); Text(b.title, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall) } } }
-                    else -> LazyColumn(Modifier.fillMaxSize()) { items(list, { it.id }) { b -> BookRow(b, { go(open(b)) }) { menuFor = b } } }
+                    list.isEmpty() -> if (every != null) Empty(when { query != null -> "Нічого не знайдено"; section == Section.READING -> "Відкрийте книгу, і вона з'явиться тут"; section == Section.FAVORITE -> "Щоб додати книгу, відкрийте її меню й виберіть «Вибране»"; else -> "Поки порожньо" })
+                    s.grid -> LazyVerticalGrid(GridCells.Adaptive(112.dp), contentPadding = PaddingValues(12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) { parts.forEach { (st, books) -> if (st != null) item(st.name, { GridItemSpan(maxLineSpan) }) { StageTitle(st, books.size, 0.dp) }; items(books, { it.id }) { b ->
+                        Column(Modifier.combinedClickable(onLongClick = { menuFor = b }, onClick = { go(open(b)) })) { Cover(b, Modifier.fillMaxWidth().aspectRatio(.68f)); if (b.progress > 0) LinearProgressIndicator({ b.progress }, Modifier.fillMaxWidth()); Text(b.title, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall) } } } }
+                    else -> LazyColumn(Modifier.fillMaxSize()) { parts.forEach { (st, books) -> if (st != null) item(st.name) { StageTitle(st, books.size, 16.dp) }; items(books, { it.id }) { b -> BookRow(b, { go(open(b)) }) { menuFor = b } } } }
                 }
             }
         }
@@ -195,6 +201,9 @@ private fun Home(jump: Section?, jumped: () -> Unit, go: (Route) -> Unit) {
     if (newShelf) { var name by remember { mutableStateOf("") }; AlertDialog({ newShelf = false }, title = { Text("Нова добірка") }, text = { OutlinedTextField(name, { name = it }, singleLine = true) }, confirmButton = { TextButton({ if (name.isNotBlank()) scope.launch { app.dao.insert(Shelf(name = name.trim())) }; newShelf = false }) { Text("Створити") } }) }
     menuFor?.let { m -> all.firstOrNull { it.id == m.id }?.let { BookSheet(it, shelves, links, { menuFor = null }, go) } }
 }
+
+@Composable
+private fun StageTitle(st: Stage, count: Int, side: androidx.compose.ui.unit.Dp) = Text("${st.title} · $count", Modifier.fillMaxWidth().padding(side, 12.dp, side, 4.dp), style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
 
 @Composable
 private fun Empty(t: String) = Box(Modifier.fillMaxWidth().padding(48.dp), Alignment.Center) { Text(t, textAlign = TextAlign.Center, color = MaterialTheme.colorScheme.onSurfaceVariant) }
@@ -225,6 +234,7 @@ private fun BookRow(b: Book, open: () -> Unit, menu: () -> Unit) = Row(Modifier.
 @Composable
 private fun BookSheet(b: Book, shelves: List<Shelf>, links: List<ShelfBook>, close: () -> Unit, go: (Route) -> Unit) {
     val context = LocalContext.current; val app = context.app; val scope = rememberCoroutineScope(); var translate by remember { mutableStateOf(false) }; var confirm by remember { mutableStateOf(false) }
+    var rename by remember { mutableStateOf(false) }; if (rename) { NameDialog(b, close); return }
     if (translate) { TranslateBookDialog(b, close, { close(); go(Route.Settings) }, { close(); go(Route.Translations) }); return }
     if (confirm) { AlertDialog(close, title = { Text("Видалити файл назавжди?") }, text = { Text("${b.title}\n\n${b.path}") }, confirmButton = { TextButton({ app.scope.launch { if (File(b.path).delete() || !File(b.path).exists()) app.dao.delete(b.id) else android.widget.Toast.makeText(context, "Не вдалося видалити файл", android.widget.Toast.LENGTH_LONG).show() }; close() }) { Text("Видалити") } }, dismissButton = { TextButton(close) { Text("Скасувати") } }); return }
     fun set(f: (Book) -> Book) { scope.launch { app.dao.get(b.id)?.let { app.dao.update(f(it)) } } }
@@ -236,13 +246,31 @@ private fun BookSheet(b: Book, shelves: List<Shelf>, links: List<ShelfBook>, clo
             act("Перекласти", Icons.Default.Translate) { translate = true }
             if (b.format == "pdf") act("Читати як текст", Icons.AutoMirrored.Filled.Article) { scope.launch { app.dao.textMode(b.id, true); close(); go(Route.Read(b.id)) } }
             if (b.format == "pdf") act("Розпізнати текст", Icons.Default.DocumentScanner) { close(); go(Route.Ocr(b.id)) }
+            act("Назва й автор", Icons.Default.Edit) { rename = true }
             act("Вибране", Icons.Default.Star, b.favorite) { set { it.copy(favorite = !it.favorite) } }
-            act("Хочу прочитати", Icons.Default.Schedule, b.toRead) { set { it.copy(toRead = !it.toRead) } }
-            act("Прочитано", Icons.Default.DoneAll, b.haveRead) { set { it.copy(haveRead = !it.haveRead) } }
+            act("Прочитано", Icons.Default.DoneAll, b.finished) { set { if (it.finished) it.copy(haveRead = false, progress = it.progress.coerceAtMost(.99f)) else it.copy(haveRead = true) } }
             shelves.forEach { sh -> val inside = links.any { it.shelfId == sh.id && it.bookId == b.id }; act("Добірка «${sh.name}»", Icons.Default.CollectionsBookmark, inside) { scope.launch { if (inside) app.dao.delete(ShelfBook(sh.id, b.id)) else app.dao.insert(ShelfBook(sh.id, b.id)) } } }
             act("До кошика", Icons.Default.Delete) { set { it.copy(trashed = true) }; close() }
         }
     } }
+}
+
+/** Назва й автори: виправити самому, визначити з книги або спитати модель. */
+@Composable
+private fun NameDialog(b: Book, close: () -> Unit) {
+    val context = LocalContext.current; val app = context.app; val scope = rememberCoroutineScope()
+    var title by remember { mutableStateOf(b.title) }; var author by remember { mutableStateOf(b.author) }; var busy by remember { mutableStateOf(false) }; var note by remember { mutableStateOf<String?>(null) }
+    val spec = remember { Engines.available(context).let { l -> l.firstOrNull { it.startsWith("geminiFree") } ?: l.firstOrNull() } }
+    fun work(f: suspend () -> Unit) { busy = true; note = null; scope.launch { try { f() } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { note = e.message ?: "Не вдалося" }; busy = false } }
+    AlertDialog(close, title = { Text("Назва й автор") }, text = { Column(Modifier.verticalScroll(rememberScrollState())) {
+        OutlinedTextField(title, { title = it }, Modifier.fillMaxWidth(), label = { Text("Назва") }, maxLines = 4)
+        OutlinedTextField(author, { author = it }, Modifier.fillMaxWidth().padding(top = 8.dp), label = { Text("Автори через кому") }, maxLines = 4)
+        Text("Файл: ${b.path.substringAfterLast('/')}", Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodySmall)
+        TextButton({ work { app.library.rename(b.id); app.dao.get(b.id)?.let { title = it.title; author = it.author } } }, enabled = !busy) { Text("Визначити з книги") }
+        if (spec != null) { TextButton({ work { app.library.askName(b.id, spec).let { title = it.title; author = it.authors.joinToString(", ") }; note = "Перевірте відповідь і натисніть «Зберегти»." } }, enabled = !busy) { Text("Запитати ШІ") }
+            Text("${Engines.title(spec)}: надішле ім'я файлу й перші сторінки книги.", style = MaterialTheme.typography.bodySmall) }
+        if (busy) LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 8.dp)); note?.let { Text(it, Modifier.padding(top = 8.dp)) }
+    } }, confirmButton = { TextButton({ app.scope.launch { if (title.trim() != b.title || author.trim() != b.author) app.dao.get(b.id)?.let { now -> if (title.trim() != now.title || author.trim() != now.author) app.dao.name(b.id, title.trim(), author.trim(), true) } }; close() }, enabled = !busy && title.isNotBlank()) { Text("Зберегти") } }, dismissButton = { TextButton(close) { Text("Скасувати") } })
 }
 
 @Composable

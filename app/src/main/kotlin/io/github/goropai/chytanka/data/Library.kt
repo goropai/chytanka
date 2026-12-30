@@ -10,11 +10,17 @@ import android.os.Environment
 import android.os.ParcelFileDescriptor
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import io.github.goropai.chytanka.app
+import io.github.goropai.chytanka.core.book.BookName
 import io.github.goropai.chytanka.core.book.EpubBook
 import io.github.goropai.chytanka.core.book.Place
 import io.github.goropai.chytanka.core.book.Relocator
+import io.github.goropai.chytanka.core.book.TitlePage
 import io.github.goropai.chytanka.core.convert.Converters
+import io.github.goropai.chytanka.core.translate.GeminiEngine
+import io.github.goropai.chytanka.core.translate.NameFinder
+import io.github.goropai.chytanka.ocr.OcrHead
 import io.github.goropai.chytanka.ocr.OcrStore
+import io.github.goropai.chytanka.translate.Engines
 import io.github.goropai.chytanka.pdf.PdfExtract
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -85,15 +91,53 @@ class Library(private val context: Context, private val dao: Books) {
         runCatching {
             if (b.format == "pdf") {
                 pdfCover(f, cover)
-                dao.meta(b.id, b.title, b.author, null, null, b.language, null, cover.takeIf { it.exists() }?.path)
+                val n = runCatching { pdfName(b) }.getOrElse { if (it is CancellationException) throw it; TitlePage.parse(f.nameWithoutExtension) }
+                dao.meta(b.id, n.title, n.authors.joinToString(", "), null, null, b.language, null, cover.takeIf { it.exists() }?.path)
             } else if (b.format in setOf("txt", "html", "htm", "md", "docx", "rtf") && f.length() > 3_000_000) dao.meta(b.id, b.title, "", null, null, null, null, null)
             else EpubBook(epub(b)).use { e ->
                 e.coverPath?.let { e.bytes(it) }?.let { saveCover(it, cover) }
                 val m = e.metadata
-                val title = m.title.takeIf { t -> t.length > 1 && t.lowercase() !in setOf("unknown", "book title", "untitled", "title") } ?: b.title
-                dao.meta(b.id, title, m.authors.filter { it.lowercase() !in setOf("unknown", "python-docx") }.joinToString(", "), m.series, m.seriesIndex, m.language, m.description, cover.takeIf { it.exists() }?.path)
+                // Коли назви в книзі немає, перетворювач ставить туди ім'я файлу; тоді розбираємо його самі.
+                val named = TitlePage.parse(f.nameWithoutExtension)
+                val title = m.title.takeIf { t -> t.length > 1 && t.lowercase() !in setOf("unknown", "book title", "untitled", "title") && t != f.nameWithoutExtension } ?: named.title
+                dao.meta(b.id, title, m.authors.filter { it.lowercase() !in setOf("unknown", "python-docx") }.ifEmpty { named.authors }.joinToString(", "), m.series, m.seriesIndex, m.language, m.description, cover.takeIf { it.exists() }?.path)
             }
         }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it; dao.meta(b.id, b.title, b.author, b.series, b.seriesIndex, b.language, b.description, null) }
+    }
+
+    /** Назва й автори PDF: з розпізнаного тексту, текстового шару або обкладинки, а якщо їх там немає - з імені файлу. */
+    private suspend fun pdfName(b: Book): BookName {
+        val f = File(b.path); val head = pdfHead(b); val store = OcrStore(context, b)
+        val scans = if (store.stamp != null) store.head(8) else emptyMap()
+        var pages = head.pages.mapIndexed { n, p -> scans[n] ?: p }
+        val bare = pages.take(4).indices.filter { n -> pages[n].lines.sumOf { l -> l.text.count(Char::isLetter) } < 4 }
+        val file = f.nameWithoutExtension; val first = TitlePage.find(pages, head.title, head.author, file)
+        if (first.fromBook && first.authors.isNotEmpty() || bare.isEmpty()) return first
+        val read = runCatching { OcrHead.read(context, f, bare) }.getOrElse { if (it is CancellationException) throw it; emptyMap() }; if (read.isEmpty()) return first
+        pages = pages.mapIndexed { n, p -> read[n] ?: p }
+        return TitlePage.find(pages, head.title, head.author, file)
+    }
+
+    private suspend fun pdfHead(b: Book) = convertLock.withLock { runInterruptible(Dispatchers.IO) {
+        PDFBoxResourceLoader.init(context); val tmp = File(context.cacheDir, "pdf").apply { mkdirs() }
+        try { PdfExtract.head(File(b.path), tmp) } finally { tmp.listFiles()?.forEach { it.delete() } }
+    } }
+
+    /** Після розпізнавання в книзі з'явився текст титулу. */
+    suspend fun refresh(id: Long) { dao.get(id)?.takeIf { !it.named }?.let { withContext(Dispatchers.IO) { describe(it) } } }
+
+    /** Знову визначає назву за самою книгою, забувши вказану вручну. */
+    suspend fun rename(id: Long) { val b = dao.get(id) ?: return; dao.name(id, b.title, b.author, false); withContext(Dispatchers.IO) { describe(b.copy(named = false)) } }
+
+    /** Питає модель: їй надсилаємо текст перших сторінок, а якщо тексту немає - знімок обкладинки. */
+    suspend fun askName(id: Long, spec: String): BookName = withContext(Dispatchers.IO) {
+        val b = dao.get(id) ?: throw IOException("Книгу не знайдено"); val f = File(b.path); val engine = Engines.forSpec(context, spec, "low") ?: throw IOException("Не додано ключ API")
+        val text = if (b.format == "pdf") { val scans = OcrStore(context, b).let { if (it.stamp != null) it.head(8) else emptyMap() }
+            pdfHead(b).pages.mapIndexed { n, p -> (scans[n] ?: p).lines.joinToString("\n") { it.text } }.joinToString("\n\n")
+        } else EpubBook(epub(b)).use { e -> (0 until minOf(6, e.spine.size)).joinToString("\n\n") { n -> runCatching { org.jsoup.Jsoup.parse(e.bytes(e.spine[n].path)!!.decodeToString()).body().wholeText() }.getOrDefault("").take(2500) } }
+        val request = NameFinder.request(f.nameWithoutExtension, text)
+        val reply = if (text.count(Char::isLetter) < 40 && b.format == "pdf" && engine is GeminiEngine) engine.look(NameFinder.system, request, OcrHead.cover(f), NameFinder.schema) else engine.complete(NameFinder.system, request, NameFinder.schema)
+        NameFinder.parse(reply.json)
     }
 
     private fun saveCover(data: ByteArray, to: File) {
@@ -200,7 +244,7 @@ class Library(private val context: Context, private val dao: Books) {
                     if (img.suffix == "jpg") bmp.compress(Bitmap.CompressFormat.JPEG, 88, o) else bmp.compress(Bitmap.CompressFormat.PNG, 100, o)
                     bmp.recycle(); o.toByteArray()
                 }.getOrNull()
-            }, OcrStore(context, b).let { if (it.stamp != null) it.pages() else emptyMap() }) { n, total -> if (Thread.interrupted()) throw InterruptedException(); converting.value = n.toFloat() / total }
+            }, OcrStore(context, b).let { if (it.stamp != null) it.pages() else emptyMap() }, b.title to b.author.split(", ").filter { it.isNotBlank() }) { n, total -> if (Thread.interrupted()) throw InterruptedException(); converting.value = n.toFloat() / total }
             part.renameTo(out)
         } finally { converting.value = null; part.delete(); tmp.listFiles()?.forEach { it.delete() } }
     }
@@ -213,7 +257,7 @@ class Library(private val context: Context, private val dao: Books) {
 
     companion object {
         /** Збільшити після змін у перетворенні книг, щоб раніше перетворені було оновлено. */
-        private const val CONVERTER = 4
+        private const val CONVERTER = 5
         val formats = Converters.textFormats + "pdf"
         val audioFormats = setOf("mp3", "m4a", "m4b", "ogg", "opus", "flac", "aac", "wav")
 

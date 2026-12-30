@@ -106,4 +106,47 @@ class ScanTest {
         EpubBook(o).use { e -> val t = tags(e); assertEquals(2, e.spine.size); assertContains(t, "h1|Розділ 1"); assertContains(t, "p|Маяк стояв на скелі, і доглядач & кіт спали."); assertContains(t, "table|А Б"); assertContains(t, "p|без тегу"); assertEquals(1, e.manifest.count { it.mediaType.startsWith("image/") }) }
         assertFailsWith<EngineException.BadOutput> { PageReader.parse("ні", 1, 1) }
     }
+
+    /** Ряд крапок збиває рушій: його стираємо до розпізнавання, а потім повертаємо в рядок змісту. */
+    @Test fun contentsDotsAreErasedAndRowsStayWhole() {
+        val s = Sheet(); val rows = listOf("Вступ" to "5", "Розділ перший" to "12", "Післямова" to "140")
+        rows.forEachIndexed { i, (t, n) -> val y = 200 + i * 40; s.line(100, y, t); for (x in 400..800 step 9) s.fill(x, y - 3, x + 3, y); s.line(820, y, n) }
+        s.fill(200, 600, 800, 900, 110)
+        val leaders = ScanLayout.leaders(s.luma, s.w, s.h, 120f); assertEquals(3, leaders.size)
+        // Самотня «5» переїхала до назви, багатоцифрові номери лишилися на місці.
+        assertTrue((400..430).any { (s.luma[186 * s.w + it].toInt() and 255) < 100 } && (820..840).none { (s.luma[186 * s.w + it].toInt() and 255) < 100 })
+        for (y in 225..290) for (x in 398..806) assertTrue((s.luma[y * s.w + x].toInt() and 255) > 200, "$x,$y")
+        val r = ScanLayout.analyze(s.luma, s.w, s.h, 120f, s.lines, leaders)
+        assertEquals(listOf("Вступ ...... 5", "Розділ перший ...... 12", "Післямова ...... 140"), r.lines.map { it.text }); assertEquals(1, r.pictures.size)
+    }
+
+    @Test fun ellipsisAndHalftoneAreNotContents() {
+        val s = Sheet(); for (k in 0..2) s.fill(300 + k * 9, 197, 303 + k * 9, 200); for (y in 500..700 step 8) for (x in 200..600 step 8) s.fill(x, y, x + 3, y + 3)
+        val before = s.luma.copyOf(); assertEquals(0, ScanLayout.leaders(s.luma, s.w, s.h, 120f).size); assertContentEquals(before, s.luma)
+    }
+
+    /** «вильных выводов» і «ВИЛЬНЫХ ВЫВОДОВ» мають ту саму форму, різниця лише у висоті. */
+    @Test fun caseFollowsHeight() {
+        val s = Sheet(); for (i in 0..5) s.line(100, 200 + i * 36, prose)
+        val y = 416; fun word(t: String, x: Int, h: Int, conf: Float) = ScanWord(t, conf, x, y - h, x + 90, y)
+        s.lines += listOf(word("ВИННИХ", 100, 12, 76f), word("НАТО", 200, 17, 76f), word("СОН", 300, 12, 96f))
+        assertEquals("винних НАТО СОН", s.result().lines.last().text)
+    }
+
+    @Test fun boldCentredLineIsHeading() {
+        val text = (0..9).map { ScanLine("$prose, а ввечері запалював лампу", if (it == 0) 80f else 60f, 200f + it * 14, 540f, 11f, .1f) }
+        val page = { n: Int -> ScanPage(600f, 800f, listOf(ScanLine("Розділ $n", 270f, 100f, 330f, 11.8f, .17f), ScanLine("МАЯК НА КРАЮ СВІТУ", 200f, 130f, 400f, 11.8f, .17f)) + text) }
+        val out = File.createTempFile("scan", ".epub")
+        try { PdfReflow(ScanLayout.pages((1..3).map(page)) { null }, emptyList(), BookMetadata("т"), true).write(out)
+            EpubBook(out).use { b -> val html = java.util.zip.ZipFile(out).use { z -> z.entries().asSequence().filter { it.name.endsWith("html") }.joinToString("") { z.getInputStream(it).readBytes().decodeToString() } }
+                assertTrue(Regex("<h\\d>Розділ 2</h\\d>").containsMatchIn(html), html.take(600)); assertTrue(html.contains("Розділ 2. МАЯК НА КРАЮ СВІТУ")); assertTrue(!Regex("<h\\d>Доглядач").containsMatchIn(html)) }
+        } finally { out.delete() }
+    }
+
+    @Test fun scatteredDiagramIsOnePictureAndRuledTableIsPicture() {
+        val a = Sheet(); a.line(100, 100, prose); for ((x, y) in listOf(120 to 300, 430 to 260, 740 to 300, 120 to 460, 740 to 460)) a.fill(x, y, x + 180, y + 80, 150); a.line(100, 640, prose)
+        a.result().let { assertEquals(2, it.lines.size); assertEquals(1, it.pictures.size) }
+        val b = Sheet(); b.line(60, 100, prose); b.frame(80, 150, 990, 420); b.fill(260, 150, 264, 420); for (i in 0..5) b.line(290, 200 + i * 36, prose)
+        b.result().let { assertEquals(1, it.lines.size); assertEquals(1, it.pictures.size) }
+    }
 }

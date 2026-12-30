@@ -8,11 +8,17 @@ import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.font.PDSimpleFont
 import com.tom_roush.pdfbox.pdmodel.graphics.image.PDImageXObject
+import com.tom_roush.pdfbox.pdmodel.interactive.action.PDActionGoTo
+import com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.destination.PDNamedDestination
+import com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.destination.PDPageFitWidthDestination
+import com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.destination.PDPageXYZDestination
+import com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.outline.PDOutlineItem
 import com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.outline.PDOutlineNode
 import com.tom_roush.pdfbox.text.PDFTextStripper
 import com.tom_roush.pdfbox.text.TextPosition
 import com.tom_roush.pdfbox.util.Vector
 import io.github.goropai.chytanka.core.book.BookMetadata
+import io.github.goropai.chytanka.core.book.TitlePage
 import io.github.goropai.chytanka.core.book.guessLanguage
 import io.github.goropai.chytanka.core.convert.NoTextLayer
 import io.github.goropai.chytanka.core.convert.PdfImage
@@ -35,8 +41,15 @@ object PdfExtract {
         (1..doc.numberOfPages).filter { n -> onPage(n, doc.numberOfPages); blank(doc, n) }.map { it - 1 } to doc.numberOfPages
     }
 
+    class Head(val pages: List<PdfPageText>, val title: String?, val author: String?)
+    /** Перші сторінки та властивості файлу: за ними визначаємо назву й авторів. */
+    fun head(source: File, tempDir: File, count: Int = 8): Head = load(source, tempDir).use { doc ->
+        val pages = (1..minOf(count, doc.numberOfPages)).map { n -> runCatching { Collector({ null }, HashMap()).page(doc, n) }.getOrElse { if (it is InterruptedException) throw it; PdfPageText(emptyList(), emptyList(), 600f, 800f) } }
+        Head(pages, runCatching { doc.documentInformation?.title }.getOrNull(), runCatching { doc.documentInformation?.author }.getOrNull())
+    }
+
     /** [scans] - розпізнані сторінки за номером з нуля: вони замінюють відповідні сторінки PDF. */
-    fun toEpub(source: File, target: File, tempDir: File, encode: (PDImageXObject) -> ByteArray?, scans: Map<Int, PdfPageText> = emptyMap(), onPage: (Int, Int) -> Unit = { _, _ -> }) {
+    fun toEpub(source: File, target: File, tempDir: File, encode: (PDImageXObject) -> ByteArray?, scans: Map<Int, PdfPageText> = emptyMap(), name: Pair<String, List<String>>? = null, onPage: (Int, Int) -> Unit = { _, _ -> }) {
         load(source, tempDir).use { doc ->
             val count = doc.numberOfPages
             // Скан видно за кількома сторінками; тоді не витрачаємо час на розкодування всіх знімків.
@@ -50,9 +63,8 @@ object PdfExtract {
             val outline = ArrayList<PdfOutline>()
             runCatching { doc.documentCatalog.documentOutline?.let { walk(doc, it, 0, outline) } }
             val info = doc.documentInformation
-            val name = source.nameWithoutExtension
-            val title = info?.title?.trim()?.takeIf { t -> t.length > 3 && !t.contains(Regex("(?i)untitled|\\.(docx?|indd|pdf|qxd)|microsoft word")) } ?: name
-            val meta = BookMetadata(title, listOfNotNull(info?.author?.trim()?.ifBlank { null }), guessLanguage(pages.drop(pages.size / 3).take(20).joinToString(" ") { p -> p.blocks?.joinToString(" ") { it.html.replace(tags, " ") } ?: p.lines.joinToString(" ") { it.text } }))
+            val found = name ?: TitlePage.find(pages.take(8), info?.title, info?.author, source.nameWithoutExtension).let { it.title to it.authors }
+            val meta = BookMetadata(found.first, found.second, guessLanguage(pages.drop(pages.size / 3).take(20).joinToString(" ") { p -> p.blocks?.joinToString(" ") { it.html.replace(tags, " ") } ?: p.lines.joinToString(" ") { it.text } }))
             PdfReflow(pages, outline, meta, scans.isNotEmpty()).write(target)
         }
     }
@@ -62,9 +74,17 @@ object PdfExtract {
     private fun walk(doc: PDDocument, node: PDOutlineNode, depth: Int, out: MutableList<PdfOutline>) {
         for (i in node.children()) {
             val page = runCatching { i.findDestinationPage(doc)?.let { doc.pages.indexOf(it) } }.getOrNull() ?: -1
-            if (page >= 0 && !i.title.isNullOrBlank()) out += PdfOutline(PdfSymbols.clean(i.title.trim()) { "" }, page, depth)
-            if (depth < 2 && out.size < 3000) walk(doc, i, depth + 1, out)
+            if (page >= 0 && !i.title.isNullOrBlank()) out += PdfOutline(PdfSymbols.clean(i.title.trim()) { "" }.replace('\u00A0', ' '), page, depth, runCatching { top(doc, i, page) }.getOrNull())
+            if (depth < 5 && out.size < 3000) walk(doc, i, depth + 1, out)
         }
+    }
+
+    /** Відстань від верху сторінки до місця, куди веде закладка. */
+    private fun top(doc: PDDocument, i: PDOutlineItem, page: Int): Float? {
+        var d = i.destination ?: (i.action as? PDActionGoTo)?.destination
+        if (d is PDNamedDestination) d = doc.documentCatalog.findNamedDestinationPage(d)
+        val y = when (d) { is PDPageXYZDestination -> d.top; is PDPageFitWidthDestination -> d.top; else -> -1 }; val p = doc.getPage(page)
+        return if (y <= 0 || p.rotation % 360 != 0) null else (p.cropBox.upperRightY - y).takeIf { it >= 0 && it < p.cropBox.height }
     }
 
     private class Collector(val encode: (PDImageXObject) -> ByteArray?, val seen: MutableMap<COSBase, Int>) : PDFTextStripper() {

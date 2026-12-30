@@ -46,6 +46,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.goropai.chytanka.app
 import io.github.goropai.chytanka.audio.SleepTimer
+import io.github.goropai.chytanka.core.book.AboutBook
 import io.github.goropai.chytanka.core.book.EpubBook
 import io.github.goropai.chytanka.core.book.TocItem
 import io.github.goropai.chytanka.core.book.chapter
@@ -67,15 +68,15 @@ class Hit(val chapter: Int, val block: Int, val start: Int, val end: Int, val sn
 /** Стан відкритої книги. bookId = 0 означає перегляд незбереженого перекладу: позиція не записується. */
 class ReaderState(private val context: Context, val bookId: Long, val file: File, val book: EpubBook, private val scope: CoroutineScope, start: Book?) : ReaderEvents {
     lateinit var web: ReaderWeb
-    var chapter by mutableIntStateOf(start?.chapter?.coerceIn(book.spine.indices) ?: 0)
+    var chapter by mutableIntStateOf((start?.chapter?.coerceIn(book.spine.indices) ?: 0).let { c -> book.shown(c).takeIf { it >= 0 } ?: book.shown(c, -1).coerceAtLeast(0) })
     var page by mutableIntStateOf(0); var pages by mutableIntStateOf(1)
-    var block = start?.block ?: 0; var offset = start?.offset ?: 0; var text = ""
+    var block = start?.takeIf { it.chapter == chapter }?.block ?: 0; var offset = start?.takeIf { it.chapter == chapter }?.offset ?: 0; var text = ""
     var menu by mutableStateOf(false); var ready by mutableStateOf(false)
     var selection by mutableStateOf<Selection?>(null); var openQuote by mutableStateOf<Long?>(null); var image by mutableStateOf<String?>(null)
     var error by mutableStateOf<String?>(null)
     val back = mutableStateListOf<Triple<Int, Int, Int>>()
     var quotes: List<Quote> = emptyList(); private var found: Hit? = null
-    private val sizes = book.spine.map { book.size(it.path).coerceAtLeast(1) }
+    private val sizes = book.spine.mapIndexed { i, s -> if (i in book.hidden) 0L else book.size(s.path).coerceAtLeast(1) }
     private val total = sizes.sum().toFloat()
     private var job: Job? = null
     var language = book.metadata.language
@@ -84,15 +85,18 @@ class ReaderState(private val context: Context, val bookId: Long, val file: File
     /** Наскрізна нумерація: переглянуті розділи рахуються точно, решта - оцінка за розміром, бо весь текст одразу не верстається. */
     private var layout: Any? = null; private val measured = mutableStateMapOf<Int, Int>()
     private fun pagesOf(range: IntRange): Int {
-        val known = measured + (chapter to pages); val rate = known.values.sum() / known.keys.sumOf { sizes[it] }.toFloat()
-        return range.sumOf { known[it] ?: (sizes[it] * rate).roundToInt().coerceAtLeast(1) }.coerceAtMost(99_999)
+        val known = measured + (chapter to pages); val rate = known.values.sum() / known.keys.sumOf { sizes[it] }.coerceAtLeast(1).toFloat()
+        return range.filter { it !in book.hidden }.sumOf { known[it] ?: (sizes[it] * rate).roundToInt().coerceAtLeast(1) }.coerceAtMost(99_999)
     }
     val bookPages by derivedStateOf { pagesOf(sizes.indices) }
     val bookPage by derivedStateOf { pagesOf(0 until chapter) + page + 1 }
-    val chapterTitle: String? get() = book.toc.lastOrNull { it.spineIndex in 0..chapter }?.title
+    val chapterTitle: String? get() = tocAt(chapter)?.title
+    /** Розділ може мати багато підрозділів у тому самому файлі; називаємо його за першим пунктом. */
+    fun tocAt(c: Int): TocItem? = book.toc.firstOrNull { it.spineIndex == c } ?: book.toc.lastOrNull { it.spineIndex in 0 until c }
 
-    fun open(index: Int, start: String = "{}") {
-        if (index !in book.spine.indices) return
+    /** [exact] - відкрити саме цей розділ, навіть якщо під час гортання його пропускаємо: знахідка пошуку, закладка. */
+    fun open(to: Int, start: String = "{}", exact: Boolean = false) {
+        val index = if (exact && to in book.spine.indices) to else book.shown(to, if (to < chapter) -1 else 1); if (index < 0) return
         ready = false; chapter = index; job?.cancel()
         job = scope.launch {
             try {
@@ -102,17 +106,17 @@ class ReaderState(private val context: Context, val bookId: Long, val file: File
             } catch (e: CancellationException) { throw e } catch (e: Exception) { error = e.message ?: "Не вдалося відкрити розділ" }
         }
     }
-    fun openAt(c: Int, b: Int, o: Int) { if (c == chapter && ready) web.js("R.go($b,$o)") else open(c, """{"block":$b,"offset":$o}""") }
+    fun openAt(c: Int, b: Int, o: Int) { if (c == chapter && ready) web.js("R.go($b,$o)") else open(c, """{"block":$b,"offset":$o}""", true) }
     fun remember() { back += Triple(chapter, block, offset); if (back.size > 30) back.removeAt(0) }
     fun goBack() { back.removeLastOrNull()?.let { openAt(it.first, it.second, it.third) } }
     fun openToc(t: TocItem) { if (t.spineIndex < 0) return; remember(); if (t.spineIndex == chapter && ready && t.fragment != null) web.js("R.anchor(${ReaderWeb.quote(t.fragment!!)})") else open(t.spineIndex, t.fragment?.let { """{"anchor":${ReaderWeb.quote(it)}}""" } ?: "{}") }
     fun openHit(h: Hit) { remember(); found = h; if (h.chapter == chapter && ready) web.js("R.found(${h.block},${h.start},${h.end})") else openAt(h.chapter, h.block, h.start) }
     fun openFraction(f: Float) {
         var left = f * total
-        for (i in sizes.indices) { if (left <= sizes[i] || i == sizes.lastIndex) { val x = (left / sizes[i]).coerceIn(0f, 1f); if (i == chapter && ready) web.js("R.page(${((pages - 1) * x).toInt()})") else open(i, """{"fraction":$x}"""); return }; left -= sizes[i] }
+        for (i in sizes.indices) { if (sizes[i] == 0L) continue; if (left <= sizes[i] || i == sizes.indexOfLast { it > 0 }) { val x = (left / sizes[i]).coerceIn(0f, 1f); if (i == chapter && ready) web.js("R.page(${((pages - 1) * x).toInt()})") else open(i, """{"fraction":$x}"""); return }; left -= sizes[i] }
     }
     fun paintQuotes() { if (ready) web.js("R.quotes([${quotes.filter { it.chapter == chapter }.joinToString(",") { """{"id":"${it.id}","sb":${it.startBlock},"so":${it.startOffset},"eb":${it.endBlock},"eo":${it.endOffset},"color":${it.color}}""" }}])") }
-    fun save() { if (bookId > 0 && ready) { val p = progress; val c = chapter; val b = block; val o = offset; context.app.scope.launch { context.app.dao.position(bookId, c, b, o, p, System.currentTimeMillis()) } } }
+    fun save() { if (bookId > 0 && ready && chapter !in book.hidden) { val p = progress; val c = chapter; val b = block; val o = offset; context.app.scope.launch { context.app.dao.position(bookId, c, b, o, p, System.currentTimeMillis()) } } }
 
     override fun onReady() { ready = true; paintQuotes(); found?.takeIf { it.chapter == chapter }?.let { web.js("R.found(${it.block},${it.start},${it.end})") }; found = null; TtsService.state.value?.let { follow(it) } }
     /** Змінюється, коли сторінку треба створити заново після падіння рушія. */
@@ -152,7 +156,7 @@ fun ReaderScreen(bookId: Long, previewId: Long, onClose: () -> Unit, onTranslate
         try {
             var b = if (bookId > 0) context.app.dao.get(bookId) else null
             val file = if (previewId > 0) File(context.app.jobDir(previewId), "result.epub") else context.app.library.epub(b ?: error("Книгу не знайдено"))
-            val epub = withContext(Dispatchers.IO) { EpubBook(file) }
+            val epub = withContext(Dispatchers.IO) { EpubBook(file).also { it.showAll = context.app.prefs.now.servicePages; it.toc; it.hidden; it.aboutPages } }
             if (b != null) b = context.app.dao.get(bookId) // нове перетворення могло перенести місце читання
             state = ReaderState(context.applicationContext, bookId, file, epub, scope, b)
             if (b != null) context.app.dao.opened(b.id, System.currentTimeMillis())
@@ -230,9 +234,10 @@ private fun Reader(s: ReaderState, onClose: () -> Unit, onTranslate: (Long) -> U
 
         AnimatedVisibility(s.menu, Modifier.align(Alignment.TopCenter), enter = slideInVertically { -it }, exit = slideOutVertically { -it }) {
             Surface(tonalElevation = 3.dp, shadowElevation = 6.dp) {
+                val known by remember { app.dao.watch(s.bookId) }.collectAsStateWithLifecycle(null)
                 Row(Modifier.fillMaxWidth().statusBarsPadding().padding(4.dp), verticalAlignment = Alignment.CenterVertically) {
                     IconButton(onClose) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "До бібліотеки") }
-                    Column(Modifier.weight(1f)) { Text(s.book.metadata.title, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Medium); Text(s.book.metadata.authors.joinToString(), maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall) }
+                    Column(Modifier.weight(1f)) { Text(known?.title ?: s.book.metadata.title, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Medium); Text(known?.author ?: s.book.metadata.authors.joinToString(), maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall) }
                     IconButton({ sheet = "search" }) { Icon(Icons.Default.Search, "Пошук") }
                     if (s.bookId > 0) {
                         IconButton({ scope.launch { val old = marks.firstOrNull { it.chapter == s.chapter && it.block == s.block && kotlin.math.abs(it.offset - s.offset) < 40 }; if (old != null) app.dao.delete(old) else app.dao.insert(Bookmark(bookId = s.bookId, chapter = s.chapter, block = s.block, offset = s.offset, text = s.text.trim().take(120), created = System.currentTimeMillis())) } }) { Icon(if (marked) Icons.Default.Bookmark else Icons.Default.BookmarkBorder, "Закладка") }
@@ -329,18 +334,45 @@ private fun SelectionBar(s: ReaderState, sel: Selection, canQuote: Boolean, onTr
 private fun TocSheet(s: ReaderState, marks: List<Bookmark>, close: () -> Unit) {
     var tab by remember { mutableIntStateOf(0) }; val scope = rememberCoroutineScope(); val app = LocalContext.current.app
     Column(Modifier.fillMaxHeight(.9f)) {
-        TabRow(tab) { Tab(tab == 0, { tab = 0 }, text = { Text("Зміст") }); Tab(tab == 1, { tab = 1 }, text = { Text("Закладки (${marks.size})") }) }
+        TabRow(tab) { Tab(tab == 0, { tab = 0 }, text = { Text("Зміст") }); Tab(tab == 1, { tab = 1 }, text = { Text("Закладки (${marks.size})", maxLines = 1) }); Tab(tab == 2, { tab = 2 }, text = { Text("Про книгу", maxLines = 1) }) }
         if (tab == 0) {
-            val now = s.book.toc.indexOfLast { it.spineIndex in 0..s.chapter }
+            // Подяки, відомості про автора тощо - у вкладці «Про книгу».
+            val toc = remember { s.book.toc.filter { it.spineIndex !in s.book.hidden } }; val now = toc.indexOf(s.tocAt(s.chapter))
             LazyColumn(state = rememberLazyListState((now - 3).coerceAtLeast(0))) {
-                itemsIndexed(s.book.toc) { i, t -> Text(t.title, Modifier.fillMaxWidth().clickable { s.openToc(t); close() }.padding(start = (20 + t.depth * 18).dp, end = 16.dp, top = 11.dp, bottom = 11.dp), fontWeight = if (i == now) FontWeight.Bold else null, color = if (i == now) MaterialTheme.colorScheme.primary else Color.Unspecified) }
+                itemsIndexed(toc) { i, t -> Text(t.title, Modifier.fillMaxWidth().clickable { s.openToc(t); close() }.padding(start = (20 + t.depth * 18).dp, end = 16.dp, top = 11.dp, bottom = 11.dp), fontWeight = if (i == now) FontWeight.Bold else null, color = if (i == now) MaterialTheme.colorScheme.primary else Color.Unspecified) }
             }
-        } else LazyColumn(Modifier.fillMaxSize()) {
+        } else if (tab == 2) AboutTab(s) else LazyColumn(Modifier.fillMaxSize()) {
             if (marks.isEmpty()) item { Text("Закладок ще немає", Modifier.padding(24.dp)) }
             items(marks, { it.id }) { m -> ListItem({ Text(m.text.ifBlank { "Розділ ${m.chapter + 1}" }, maxLines = 2, overflow = TextOverflow.Ellipsis) }, Modifier.clickable { s.remember(); s.openAt(m.chapter, m.block, m.offset); close() },
-                supportingContent = { Text(s.book.toc.lastOrNull { it.spineIndex in 0..m.chapter }?.title.orEmpty(), maxLines = 1) }, trailingContent = { IconButton({ scope.launch { app.dao.delete(m) } }) { Icon(Icons.Default.Delete, "Видалити") } }) }
+                supportingContent = { Text(s.tocAt(m.chapter)?.title.orEmpty(), maxLines = 1) }, trailingContent = { IconButton({ scope.launch { app.dao.delete(m) } }) { Icon(Icons.Default.Delete, "Видалити") } }) }
         }
     }
+}
+
+private class About(val cover: androidx.compose.ui.graphics.ImageBitmap?, val facts: List<Pair<String, String>>, val pages: List<String>)
+
+/** Обкладинка, вихідні дані й тексти службових сторінок, яких немає під час гортання. */
+@Composable
+private fun AboutTab(s: ReaderState) {
+    val app = LocalContext.current.app; val known by remember { app.dao.watch(s.bookId) }.collectAsStateWithLifecycle(null)
+    val about by produceState<About?>(null) { value = withContext(Dispatchers.IO) {
+        val pages = s.book.aboutPages.sorted().map { s.book.aboutText(it) }.filter { it.any(Char::isLetter) }
+        // У перетвореній книзі першим зображенням буває рисунок із тексту, тому для неї беремо знімок обкладинки з бібліотеки.
+        val own = app.dao.get(s.bookId); fun saved() = runCatching { own?.cover?.let { android.graphics.BitmapFactory.decodeFile(it)?.asImageBitmap() } }.getOrNull()
+        val cover = (if (own != null && own.format != "epub") saved() else null) ?: runCatching { s.book.coverPath?.let { s.book.bytes(it) }?.let { d ->
+            val o = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }; android.graphics.BitmapFactory.decodeByteArray(d, 0, d.size, o)
+            o.inSampleSize = maxOf(1, maxOf(o.outWidth, o.outHeight) / 900); o.inJustDecodeBounds = false; android.graphics.BitmapFactory.decodeByteArray(d, 0, d.size, o)?.asImageBitmap() } }.getOrNull()
+            ?: saved()
+        About(cover, AboutBook.facts(pages.joinToString("\n"), s.book.publisher, s.book.metadata), pages)
+    } }
+    val a = about ?: return
+    androidx.compose.foundation.text.selection.SelectionContainer { LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(20.dp)) {
+        a.cover?.let { c -> item { Image(c, "Обкладинка", Modifier.fillMaxWidth().heightIn(max = 280.dp).padding(bottom = 16.dp)) } }
+        item { Column(Modifier.padding(bottom = 12.dp)) { Text(known?.title ?: s.book.metadata.title, style = MaterialTheme.typography.titleLarge); Text(known?.author ?: s.book.metadata.authors.joinToString()) } }
+        items(a.facts) { (k, v) -> Row(Modifier.padding(vertical = 3.dp)) { Text(k, Modifier.width(120.dp), color = MaterialTheme.colorScheme.onSurfaceVariant); Text(v) } }
+        s.book.metadata.description?.takeIf { it.isNotBlank() }?.let { d -> item { Text(d, Modifier.padding(top = 12.dp)) } }
+        items(a.pages) { t -> Column { HorizontalDivider(Modifier.padding(vertical = 14.dp)); Text(t) } }
+    } }
 }
 
 @Composable
@@ -349,7 +381,7 @@ private fun SearchSheet(s: ReaderState, open: (Hit) -> Unit) {
     LaunchedEffect(q) {
         hits.clear(); if (q.trim().length < 2) return@LaunchedEffect
         delay(350); busy = true
-        for (c in s.book.spine.indices) {
+        for (c in s.book.spine.indices) { if (c in s.book.hidden && c in s.book.contentsPages) continue
             val found = withContext(Dispatchers.IO) { runCatching { s.book.chapter(c).blocks }.getOrDefault(emptyList()).flatMapIndexed { b, t ->
                 generateSequence(t.indexOf(q.trim(), 0, true)) { t.indexOf(q.trim(), it + 1, true) }.takeWhile { it >= 0 }.map { Hit(c, b, it, it + q.trim().length, t.substring((it - 50).coerceAtLeast(0), (it + 90).coerceAtMost(t.length)).replace(Regex("\\s+"), " ")) }.toList()
             } }
@@ -364,7 +396,7 @@ private fun SearchSheet(s: ReaderState, open: (Hit) -> Unit) {
         if (busy) LinearProgressIndicator(Modifier.fillMaxWidth().padding(16.dp, 6.dp))
         LazyColumn(Modifier.fillMaxSize()) {
             if (!busy && q.trim().length >= 2 && hits.isEmpty()) item { Text("Нічого не знайдено", Modifier.padding(24.dp)) }
-            items(hits) { h -> ListItem({ Text("…${h.snippet}…") }, Modifier.clickable { open(h) }, supportingContent = { Text(s.book.toc.lastOrNull { it.spineIndex in 0..h.chapter }?.title.orEmpty(), maxLines = 1) }) }
+            items(hits) { h -> ListItem({ Text("…${h.snippet}…") }, Modifier.clickable { open(h) }, supportingContent = { Text(s.tocAt(h.chapter)?.title.orEmpty(), maxLines = 1) }) }
         }
     }
 }
