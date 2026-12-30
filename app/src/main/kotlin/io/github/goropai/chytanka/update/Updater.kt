@@ -70,7 +70,10 @@ class Updater(private val app: App) {
                 val sum = digest.digest().joinToString("") { "%02x".format(it) }
                 if (r.sha256 != null && !r.sha256.equals(sum, true)) throw IOException("Контрольна сума не збігається")
                 val installer = app.packageManager.packageInstaller
-                val id = installer.createSession(PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply { setAppPackageName(app.packageName); if (Build.VERSION.SDK_INT >= 31) setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED) })
+                val id = installer.createSession(PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply { setAppPackageName(app.packageName)
+                    // Лише з вікном підтвердження: «тихе» оновлення HyperOS відхиляє з «Permission denied».
+                    if (Build.VERSION.SDK_INT >= 31) setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_REQUIRED)
+                })
                 installer.openSession(id).use { s ->
                     s.openWrite("app", 0, apk.length()).use { o -> apk.inputStream().use { it.copyTo(o) }; s.fsync(o) }
                     s.commit(PendingIntent.getBroadcast(app, id, Intent(app, InstallReceiver::class.java), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE).intentSender)
@@ -85,7 +88,10 @@ class InstallReceiver : BroadcastReceiver() {
         when (val s = i.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)) {
             PackageInstaller.STATUS_PENDING_USER_ACTION -> @Suppress("DEPRECATION") i.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)?.let { c.startActivity(it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
             PackageInstaller.STATUS_SUCCESS -> c.app.updater.state.value = UpdateState.Idle
-            else -> c.app.updater.state.value = UpdateState.Error(if (s == PackageInstaller.STATUS_FAILURE_ABORTED) "Встановлення скасовано" else "Встановлення не вдалося: ${i.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)}")
+            else -> c.app.updater.state.value = i.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE).let { m ->
+                // Тим самим кодом система позначає і скасування людиною, і власну заборону.
+                UpdateState.Error(if (s == PackageInstaller.STATUS_FAILURE_ABORTED && (m == null || "User rejected" in m)) "Встановлення скасовано" else "Система не встановила оновлення: ${m ?: "код $s"}")
+            }
         }
     }
 }
