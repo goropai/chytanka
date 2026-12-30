@@ -92,17 +92,29 @@ class Library(private val context: Context, private val dao: Books) {
             if (b.format == "pdf") {
                 pdfCover(f, cover)
                 val n = runCatching { pdfName(b) }.getOrElse { if (it is CancellationException) throw it; TitlePage.parse(f.nameWithoutExtension) }
-                dao.meta(b.id, n.title, n.authors.joinToString(", "), null, null, b.language, null, cover.takeIf { it.exists() }?.path)
-            } else if (b.format in setOf("txt", "html", "htm", "md", "docx", "rtf") && f.length() > 3_000_000) dao.meta(b.id, b.title, "", null, null, null, null, null)
+                dao.meta(b.id, n.title, n.authors.joinToString(", "), null, null, b.language, null, coverOf(b.id))
+            } else if (b.format in setOf("txt", "html", "htm", "md", "docx", "rtf") && f.length() > 3_000_000) dao.meta(b.id, b.title, "", null, null, null, null, coverOf(b.id))
             else EpubBook(epub(b)).use { e ->
                 e.coverPath?.let { e.bytes(it) }?.let { saveCover(it, cover) }
                 val m = e.metadata
                 // Коли назви в книзі немає, перетворювач ставить туди ім'я файлу; тоді розбираємо його самі.
                 val named = TitlePage.parse(f.nameWithoutExtension)
                 val title = m.title.takeIf { t -> t.length > 1 && t.lowercase() !in setOf("unknown", "book title", "untitled", "title") && t != f.nameWithoutExtension } ?: named.title
-                dao.meta(b.id, title, m.authors.filter { it.lowercase() !in setOf("unknown", "python-docx") }.ifEmpty { named.authors }.joinToString(", "), m.series, m.seriesIndex, m.language, m.description, cover.takeIf { it.exists() }?.path)
+                dao.meta(b.id, title, m.authors.filter { it.lowercase() !in setOf("unknown", "python-docx") }.ifEmpty { named.authors }.joinToString(", "), m.series, m.seriesIndex, m.language, m.description, coverOf(b.id))
             }
-        }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it; dao.meta(b.id, b.title, b.author, b.series, b.seriesIndex, b.language, b.description, null) }
+        }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it; dao.meta(b.id, b.title, b.author, b.series, b.seriesIndex, b.language, b.description, chosen(b.id).firstOrNull()?.path) }
+    }
+
+    /** Обкладинка, яку вибрав користувач, лежить окремо: перегляд файлів її не змінює. Ім'я щоразу нове, щоб список не показував стару з кешу. */
+    private fun chosen(id: Long) = covers.listFiles { f -> f.name.startsWith("u$id-") }.orEmpty().sortedByDescending { it.name }
+    private fun coverOf(id: Long) = (chosen(id).firstOrNull() ?: File(covers, "$id.jpg").takeIf { it.exists() })?.path
+    fun hasChosenCover(id: Long) = chosen(id).isNotEmpty()
+
+    /** Ставить вибрану обкладинку; null - повернути ту, що в самій книзі. */
+    suspend fun setCover(id: Long, data: ByteArray?) = withContext(Dispatchers.IO) {
+        val old = chosen(id)
+        if (data != null) { val f = File(covers, "u$id-${System.currentTimeMillis()}.jpg"); saveCover(data, f); if (!f.exists()) throw IOException("Не вдалося прочитати зображення") }
+        old.forEach { it.delete() }; dao.cover(id, coverOf(id))
     }
 
     /** Назва й автори PDF: з розпізнаного тексту, текстового шару або обкладинки, а якщо їх там немає - з імені файлу. */
@@ -135,7 +147,7 @@ class Library(private val context: Context, private val dao: Books) {
         val text = if (b.format == "pdf") { val scans = OcrStore(context, b).let { if (it.stamp != null) it.head(8) else emptyMap() }
             pdfHead(b).pages.mapIndexed { n, p -> (scans[n] ?: p).lines.joinToString("\n") { it.text } }.joinToString("\n\n")
         } else EpubBook(epub(b)).use { e -> (0 until minOf(6, e.spine.size)).joinToString("\n\n") { n -> runCatching { org.jsoup.Jsoup.parse(e.bytes(e.spine[n].path)!!.decodeToString()).body().wholeText() }.getOrDefault("").take(2500) } }
-        val request = NameFinder.request(f.nameWithoutExtension, text)
+        val request = NameFinder.request(f.nameWithoutExtension, text, b.title, b.author)
         val reply = if (text.count(Char::isLetter) < 40 && b.format == "pdf" && engine is GeminiEngine) engine.look(NameFinder.system, request, OcrHead.cover(f), NameFinder.schema) else engine.complete(NameFinder.system, request, NameFinder.schema)
         NameFinder.parse(reply.json)
     }

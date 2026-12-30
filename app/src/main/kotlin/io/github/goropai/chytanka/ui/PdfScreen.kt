@@ -51,25 +51,39 @@ private class PdfDoc(file: File) {
 fun PdfScreen(id: Long, onClose: () -> Unit, onText: () -> Unit) {
     val context = LocalContext.current; val app = context.app; val scope = rememberCoroutineScope(); val s by app.prefs.flow.collectAsStateWithLifecycle()
     var doc by remember { mutableStateOf<PdfDoc?>(null) }; var book by remember { mutableStateOf<Book?>(null) }; var error by remember { mutableStateOf<String?>(null) }; var ratio by remember { mutableFloatStateOf(1.4f) }; var menu by remember { mutableStateOf(false) }
+    var auto by remember { mutableStateOf(false) }; var running by remember { mutableStateOf(false) }
     LaunchedEffect(id) { try { val b = app.dao.get(id)!!; val d = withContext(Dispatchers.IO) { PdfDoc(File(b.path)) }; ratio = d.ratio(); book = b; doc = d } catch (e: CancellationException) { throw e } catch (e: Exception) { error = "Не вдалося відкрити PDF: ${e.message}" } }
     DisposableEffect(Unit) { onDispose { doc?.let { d -> app.scope.launch { d.close() } } } }
-    BackHandler(menu) { menu = false }
-    ReaderWindow(menu, s)
+    BackHandler(menu) { menu = false }; BackHandler(auto) { auto = false; running = false }
+    ReaderWindow(menu, if (running) s.copy(keepScreen = true) else s)
     Box(Modifier.fillMaxSize().background(if (s.theme == ReaderTheme.DAY) Color(0xFFD8D8D8) else lerp(parseColor(s.theme.bg), Color.Gray, .15f))) {
         val d = doc
         if (d == null) { if (error != null) Column(Modifier.align(Alignment.Center).padding(32.dp)) { Text(error!!); TextButton(onClose) { Text("Назад") } } else CircularProgressIndicator(Modifier.align(Alignment.Center)); return@Box }
         val list = rememberLazyListState(book!!.page.coerceIn(0, d.count - 1)); var zoom by remember { mutableFloatStateOf(1f) }; val sideways = rememberScrollState()
         LaunchedEffect(list) { snapshotFlow { list.firstVisibleItemIndex to (list.layoutInfo.visibleItemsInfo.isNotEmpty() && !list.canScrollForward) }.distinctUntilChanged().collect { (p, end) -> app.dao.page(id, p, if (end) 1f else (p + 1f) / d.count, System.currentTimeMillis()) } }
-        LaunchedEffect(Unit) { Keys.page.collect { x -> list.animateScrollBy(x * list.layoutInfo.viewportSize.height * .9f) } }
+        LaunchedEffect(Unit) { Keys.page.collect { x -> if (auto) app.prefs.update { it.copy(autoPdf = (it.autoPdf - x).coerceIn(AutoScroll.levels)) } else list.animateScrollBy(x * list.layoutInfo.viewportSize.height * .9f) } }
+        val density = androidx.compose.ui.platform.LocalDensity.current.density
+        LaunchedEffect(auto, running, s.autoPdf) {
+            if (!auto || !running) return@LaunchedEffect
+            val speed = AutoScroll.speed(s.autoPdf) * density; var last = withFrameNanos { it }; var rest = 0f
+            while (true) {
+                val t = withFrameNanos { it }; val dt = ((t - last) / 1e9f).coerceAtMost(.1f); last = t
+                if (list.isScrollInProgress) { rest = 0f; continue } // стрічку веде палець
+                rest += speed * zoom * dt; val whole = rest.toInt(); if (whole == 0) continue
+                rest -= whole; list.dispatchRawDelta(whole.toFloat())
+                if (!list.canScrollForward) { auto = false; running = false; break }
+            }
+        }
         DisposableEffect(s.volumeKeys) { Keys.active = s.volumeKeys; onDispose { Keys.active = false } }
         BoxWithConstraints(Modifier.fillMaxSize().pointerInput(Unit) { awaitEachGesture {
             awaitFirstDown(requireUnconsumed = false)
             do { val e = awaitPointerEvent(androidx.compose.ui.input.pointer.PointerEventPass.Initial); if (e.changes.count { it.pressed } > 1) { zoom = (zoom * e.calculateZoom()).coerceIn(1f, 4f); val p = e.calculatePan(); sideways.dispatchRawDelta(-p.x); list.dispatchRawDelta(-p.y); e.changes.forEach { it.consume() } } } while (e.changes.any { it.pressed })
-        } }.pointerInput(Unit) { detectTapGestures(onDoubleTap = { zoom = if (zoom > 1.1f) 1f else 2f }) { menu = !menu } }) {
+        } }.pointerInput(Unit) { detectTapGestures(onDoubleTap = { zoom = if (zoom > 1.1f) 1f else 2f }) { if (auto) running = !running else menu = !menu } }) {
             val w = maxWidth * zoom; val px = with(androidx.compose.ui.platform.LocalDensity.current) { maxWidth.roundToPx() }
             Box(Modifier.fillMaxSize().horizontalScroll(sideways)) { LazyColumn(Modifier.width(w).fillMaxHeight(), list, verticalArrangement = Arrangement.spacedBy(6.dp)) { items(d.count) { n -> PdfPage(d, n, (px * if (zoom > 2.2f) 3f else if (zoom > 1.3f) 2f else 1f).toInt(), ratio, s.theme) } } }
         }
         val now by remember { derivedStateOf { list.firstVisibleItemIndex } }
+        if (auto) AutoScrollBar(running, s.autoPdf, Modifier.align(Alignment.BottomCenter), { v -> app.prefs.update { it.copy(autoPdf = v) } }, { running = !running }) { auto = false; running = false }
         if (menu) {
             Surface(Modifier.align(Alignment.TopCenter), tonalElevation = 3.dp, shadowElevation = 6.dp) { Row(Modifier.fillMaxWidth().statusBarsPadding().padding(4.dp), verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClose) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "До бібліотеки") }; Text(book!!.title, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -79,6 +93,7 @@ fun PdfScreen(id: Long, onClose: () -> Unit, onText: () -> Unit) {
                 Text("Сторінка ${now + 1} з ${d.count}", Modifier.align(Alignment.CenterHorizontally), style = MaterialTheme.typography.bodySmall)
                 Slider(now.toFloat(), { scope.launch { list.scrollToItem(it.toInt()) } }, valueRange = 0f..(d.count - 1).coerceAtLeast(1).toFloat())
                 Button({ scope.launch { app.dao.textMode(id, true); onText() } }, Modifier.align(Alignment.CenterHorizontally)) { Icon(Icons.AutoMirrored.Filled.Article, null); Spacer(Modifier.width(8.dp)); Text("Режим тексту: озвучення, пошук, цитати") }
+                TextButton({ menu = false; auto = true; running = true }, Modifier.align(Alignment.CenterHorizontally)) { Icon(Icons.Default.KeyboardDoubleArrowDown, null); Spacer(Modifier.width(8.dp)); Text("Автопрокрутка") }
             } }
         }
     }

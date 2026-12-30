@@ -29,6 +29,11 @@ object Spoken {
     /** Після цих слів рік стоїть у називному чи знахідному відмінку: «за 1950 год», «на 1950 год». */
     private val bare = setOf("за", "на", "и", "і", "й", "та", "или", "або", "через", "это", "це", "про", "по")
 
+    private val open = Regex("(?:(?<![\\p{L}\\d])[А-ЯЁІЇЄҐ]|(?<![\\p{L}\\d.])(?<!\\d[\\s\u00A0])(?:г|м|ім|ул|вул|просп|пл|проф|акад|доц|св|гр|см))\\.[\\s\u00A0]*$")
+
+    /** Крапка в кінці [s] належить ініціалу чи скороченню перед назвою («в г. Москве», «А. Е. Воробьев»), і речення триває. */
+    fun continues(s: String, language: String?) = (language == "ru" || language == "uk") && open.containsMatchIn(s.takeLast(16))
+
     fun text(s: String, language: String?): String {
         val rules = when (language) { "ru" -> ru; "uk" -> uk; else -> return s }
         return rules.fold(s) { t, r -> r.regex.replace(t) { m ->

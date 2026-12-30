@@ -75,6 +75,11 @@ class ReaderState(private val context: Context, val bookId: Long, val file: File
     var selection by mutableStateOf<Selection?>(null); var openQuote by mutableStateOf<Long?>(null); var image by mutableStateOf<String?>(null)
     var error by mutableStateOf<String?>(null)
     val back = mutableStateListOf<Triple<Int, Int, Int>>()
+    /** Автопрокрутка: [auto] - режим увімкнено, [running] - текст рухається. На цей час сторінки замінює вертикальна стрічка. */
+    var auto by mutableStateOf(false); var running by mutableStateOf(false)
+    fun look() = context.app.prefs.now.let { if (auto) it.copy(scroll = true) else it }
+    /** [wait] - новий розділ: дати дочитати початок, перш ніж рушити. */
+    fun pushAuto(wait: Boolean = false) { if (ready) web.js("R.auto(${if (auto && running) AutoScroll.speed(context.app.prefs.now.autoText) else 0f},$auto,$wait)") }
     var quotes: List<Quote> = emptyList(); private var found: Hit? = null
     private val sizes = book.spine.mapIndexed { i, s -> if (i in book.hidden) 0L else book.size(s.path).coerceAtLeast(1) }
     private val total = sizes.sum().toFloat()
@@ -102,14 +107,15 @@ class ReaderState(private val context: Context, val bookId: Long, val file: File
             try {
                 val ch = withContext(Dispatchers.IO) { book.chapter(index) }
                 if (language == null) language = guessLanguage(ch.blocks.joinToString(" "))
-                web.show(ch, context.app.prefs.now, language, start)
+                web.show(ch, look(), language, start)
             } catch (e: CancellationException) { throw e } catch (e: Exception) { error = e.message ?: "Не вдалося відкрити розділ" }
         }
     }
     fun openAt(c: Int, b: Int, o: Int) { if (c == chapter && ready) web.js("R.go($b,$o)") else open(c, """{"block":$b,"offset":$o}""", true) }
     fun remember() { back += Triple(chapter, block, offset); if (back.size > 30) back.removeAt(0) }
     fun goBack() { back.removeLastOrNull()?.let { openAt(it.first, it.second, it.third) } }
-    fun openToc(t: TocItem) { if (t.spineIndex < 0) return; remember(); if (t.spineIndex == chapter && ready && t.fragment != null) web.js("R.anchor(${ReaderWeb.quote(t.fragment!!)})") else open(t.spineIndex, t.fragment?.let { """{"anchor":${ReaderWeb.quote(it)}}""" } ?: "{}") }
+    /** Вибір розділу у змісті - звичайний перехід без повернення; [link] - посилання в тексті, наприклад виноска, звідки повертаються до речення. */
+    fun openToc(t: TocItem, link: Boolean = false) { if (t.spineIndex < 0) return; if (link) remember() else back.clear(); if (t.spineIndex == chapter && ready && t.fragment != null) web.js("R.anchor(${ReaderWeb.quote(t.fragment!!)})") else open(t.spineIndex, t.fragment?.let { """{"anchor":${ReaderWeb.quote(it)}}""" } ?: "{}") }
     fun openHit(h: Hit) { remember(); found = h; if (h.chapter == chapter && ready) web.js("R.found(${h.block},${h.start},${h.end})") else openAt(h.chapter, h.block, h.start) }
     fun openFraction(f: Float) {
         var left = f * total
@@ -118,7 +124,7 @@ class ReaderState(private val context: Context, val bookId: Long, val file: File
     fun paintQuotes() { if (ready) web.js("R.quotes([${quotes.filter { it.chapter == chapter }.joinToString(",") { """{"id":"${it.id}","sb":${it.startBlock},"so":${it.startOffset},"eb":${it.endBlock},"eo":${it.endOffset},"color":${it.color}}""" }}])") }
     fun save() { if (bookId > 0 && ready && chapter !in book.hidden) { val p = progress; val c = chapter; val b = block; val o = offset; context.app.scope.launch { context.app.dao.position(bookId, c, b, o, p, System.currentTimeMillis()) } } }
 
-    override fun onReady() { ready = true; paintQuotes(); found?.takeIf { it.chapter == chapter }?.let { web.js("R.found(${it.block},${it.start},${it.end})") }; found = null; TtsService.state.value?.let { follow(it) } }
+    override fun onReady() { ready = true; paintQuotes(); found?.takeIf { it.chapter == chapter }?.let { web.js("R.found(${it.block},${it.start},${it.end})") }; found = null; if (auto) pushAuto(true); TtsService.state.value?.let { follow(it) } }
     /** Змінюється, коли сторінку треба створити заново після падіння рушія. */
     var generation by mutableIntStateOf(0); private var crashed = 0L
     override fun onCrash() {
@@ -128,19 +134,19 @@ class ReaderState(private val context: Context, val bookId: Long, val file: File
     }
     override fun onPage(page: Int, pages: Int, block: Int, offset: Int, text: String) { count(pages.coerceAtLeast(1)); this.page = page; this.block = block; this.offset = offset; this.text = text; save() }
     private fun count(n: Int) {
-        val l = context.app.prefs.now.let { listOf(it.fontSize, it.lineHeight, it.margin, it.font, it.justify, it.hyphens, it.scroll, it.publisherStyles, web.width) }
+        val l = look().let { listOf(it.fontSize, it.lineHeight, it.margin, it.font, it.justify, it.hyphens, it.scroll, it.publisherStyles, web.width) }
         if (l != layout) { measured.clear(); layout = l }
         pages = n; measured[chapter] = n
     }
-    override fun onEdge(d: Int) { if (ready) open(chapter + d, if (d < 0) """{"end":true}""" else "{}") }
-    override fun onMenu() { menu = !menu }
-    override fun onQuote(id: Long) { openQuote = id }
-    override fun onImage(src: String) { image = percentDecode(src.removePrefix(ReaderWeb.HOST)) }
-    override fun onSelection(s: Selection?) { selection = s }
+    override fun onEdge(d: Int) { if (auto && d > 0 && book.shown(chapter + 1) < 0) { auto = false; running = false; open(chapter, """{"end":true}""", true); return }; if (ready) open(chapter + d, if (d < 0) """{"end":true}""" else "{}") }
+    override fun onMenu() { if (auto) running = !running else menu = !menu }
+    override fun onQuote(id: Long) { running = false; openQuote = id }
+    override fun onImage(src: String) { running = false; image = percentDecode(src.removePrefix(ReaderWeb.HOST)) }
+    override fun onSelection(s: Selection?) { if (s != null) running = false; selection = s }
     override fun onLink(href: String) {
         if (href.startsWith("http://") || href.startsWith("https://") || href.startsWith("mailto:")) { runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(href)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }; return }
         val (path, frag) = book.link(book.spine[chapter].path, href)
-        openToc(TocItem("", path, frag, 0, book.spineIndexOf(path)))
+        openToc(TocItem("", path, frag, 0, book.spineIndexOf(path)), true)
     }
     fun follow(s: io.github.goropai.chytanka.tts.Speech) {
         if (s.bookId != bookId) return
@@ -211,21 +217,22 @@ private fun Reader(s: ReaderState, onClose: () -> Unit, onTranslate: (Long) -> U
     val mine = speech?.takeIf { it.bookId == s.bookId }
     val marked = marks.any { it.chapter == s.chapter && it.block == s.block && kotlin.math.abs(it.offset - s.offset) < 40 }
 
-    ReaderWindow(s.menu || sheet != null, settings)
+    ReaderWindow(s.menu || sheet != null, if (s.running) settings.copy(keepScreen = true) else settings)
+    LaunchedEffect(s.auto, s.running, settings.autoText) { s.pushAuto() }
     LaunchedEffect(quotes, s.ready) { s.quotes = quotes; s.paintQuotes() }
     LaunchedEffect(mine) { if (mine != null) s.follow(mine) else if (s.ready) s.web.js("R.speak(-1,0,0)") }
-    LaunchedEffect(Unit) { Keys.page.collect { d -> if (settings.volumeKeys) s.web.js("R.turn($d)") } }
+    LaunchedEffect(Unit) { Keys.page.collect { d -> if (app.prefs.now.volumeKeys) { if (s.auto) app.prefs.update { it.copy(autoText = (it.autoText - d).coerceIn(AutoScroll.levels)) } else s.web.js("R.turn($d)") } } }
     DisposableEffect(settings.volumeKeys, mine?.playing) { Keys.active = settings.volumeKeys && mine?.playing != true; onDispose { Keys.active = false } }
-    BackHandler { when { s.selection != null -> s.web.js("R.unselect()"); s.menu -> s.menu = false; s.back.isNotEmpty() -> s.goBack(); else -> onClose() } }
+    BackHandler { when { s.selection != null -> s.web.js("R.unselect()"); s.auto -> { s.auto = false; s.running = false }; s.menu -> s.menu = false; s.back.isNotEmpty() -> s.goBack(); else -> onClose() } }
 
     Box(Modifier.fillMaxSize().background(bg)) {
-        val style = remember(settings) { listOf(settings.theme, settings.fontSize, settings.lineHeight, settings.margin, settings.font, settings.justify, settings.hyphens, settings.scroll) }
+        val style = remember(settings, s.auto) { listOf(settings.theme, settings.fontSize, settings.lineHeight, settings.margin, settings.font, settings.justify, settings.hyphens, settings.scroll || s.auto) }
         var applied by remember { mutableStateOf(style) }; var publisher by remember { mutableStateOf(settings.publisherStyles) }
         key(s.generation) { AndroidView({ c -> ReaderWeb(c, s).also { s.web = it; it.book = s.book; s.open(s.chapter, """{"block":${s.block},"offset":${s.offset}}""") } }, Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.displayCutout).padding(bottom = if (mine != null) 48.dp else 0.dp), onRelease = { it.destroy() }) }
         LaunchedEffect(style, settings.publisherStyles) {
-            if (settings.publisherStyles != publisher) { publisher = settings.publisherStyles; applied = style; s.openAtCurrent() } else if (style != applied) { applied = style; s.web.restyle(settings) }
+            if (settings.publisherStyles != publisher) { publisher = settings.publisherStyles; applied = style; s.openAtCurrent() } else if (style != applied) { applied = style; s.web.restyle(s.look()) }
         }
-        Row(Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
+        Row(Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(bg).padding(horizontal = 16.dp, vertical = 4.dp)) {
             Text(s.chapterTitle.orEmpty(), Modifier.weight(1f), color = fg.copy(alpha = .55f), fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text("${s.bookPage} / ${s.bookPages} · ${(s.progress * 100).toInt()}%", color = fg.copy(alpha = .55f), fontSize = 11.sp)
         }
@@ -248,7 +255,8 @@ private fun Reader(s: ReaderState, onClose: () -> Unit, onTranslate: (Long) -> U
             }
         }
         Column(Modifier.align(Alignment.BottomCenter)) {
-            if (s.back.isNotEmpty() && s.selection == null) Surface(Modifier.padding(start = 16.dp, bottom = 28.dp).clip(CircleShape).clickable { s.goBack() }, color = MaterialTheme.colorScheme.secondaryContainer) { Row(Modifier.padding(12.dp, 6.dp), verticalAlignment = Alignment.CenterVertically) { Icon(Icons.AutoMirrored.Filled.Undo, null, Modifier.size(18.dp)); Text(" Повернутися", fontSize = 13.sp) } }
+            if (s.back.isNotEmpty() && s.selection == null && !s.auto) Surface(Modifier.padding(start = 16.dp, bottom = 28.dp).clip(CircleShape).clickable { s.goBack() }, color = MaterialTheme.colorScheme.secondaryContainer) { Row(Modifier.padding(12.dp, 6.dp), verticalAlignment = Alignment.CenterVertically) { Icon(Icons.AutoMirrored.Filled.Undo, null, Modifier.size(18.dp)); Text(" Повернутися", fontSize = 13.sp) } }
+            if (s.auto && s.selection == null) AutoScrollBar(s.running, settings.autoText, setLevel = { v -> app.prefs.update { it.copy(autoText = v) } }, toggle = { s.running = !s.running }) { s.auto = false; s.running = false }
             if (mine != null) SpeechBar(s, mine) { sheet = "voice" }
             AnimatedVisibility(s.menu, enter = slideInVertically { it }, exit = slideOutVertically { it }) {
                 Surface(tonalElevation = 3.dp, shadowElevation = 6.dp) {
@@ -260,6 +268,7 @@ private fun Reader(s: ReaderState, onClose: () -> Unit, onTranslate: (Long) -> U
                             BarButton(Icons.AutoMirrored.Filled.Toc, "Зміст") { sheet = "toc" }
                             BarButton(Icons.Default.FormatQuote, "Цитати") { sheet = "quotes" }
                             BarButton(Icons.AutoMirrored.Filled.VolumeUp, "Вголос") { if (mine == null) { TtsService.start(context, s.bookId, s.file, s.chapter, s.block, s.offset); s.menu = false } else TtsService.send(context, "stop") }
+                            BarButton(Icons.Default.KeyboardDoubleArrowDown, "Прокрутка") { if (mine != null) TtsService.send(context, "stop"); s.menu = false; s.auto = true; s.running = true }
                             BarButton(Icons.Default.DarkMode, theme.title) { app.prefs.update { it.copy(theme = ReaderTheme.entries[(it.theme.ordinal + 1) % ReaderTheme.entries.size]) } }
                             BarButton(Icons.Default.TextFields, "Вигляд") { sheet = "style" }
                         }
@@ -359,7 +368,7 @@ private fun AboutTab(s: ReaderState) {
         val pages = s.book.aboutPages.sorted().map { s.book.aboutText(it) }.filter { it.any(Char::isLetter) }
         // У перетвореній книзі першим зображенням буває рисунок із тексту, тому для неї беремо знімок обкладинки з бібліотеки.
         val own = app.dao.get(s.bookId); fun saved() = runCatching { own?.cover?.let { android.graphics.BitmapFactory.decodeFile(it)?.asImageBitmap() } }.getOrNull()
-        val cover = (if (own != null && own.format != "epub") saved() else null) ?: runCatching { s.book.coverPath?.let { s.book.bytes(it) }?.let { d ->
+        val cover = (if (own != null && (own.format != "epub" || app.library.hasChosenCover(own.id))) saved() else null) ?: runCatching { s.book.coverPath?.let { s.book.bytes(it) }?.let { d ->
             val o = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }; android.graphics.BitmapFactory.decodeByteArray(d, 0, d.size, o)
             o.inSampleSize = maxOf(1, maxOf(o.outWidth, o.outHeight) / 900); o.inJustDecodeBounds = false; android.graphics.BitmapFactory.decodeByteArray(d, 0, d.size, o)?.asImageBitmap() } }.getOrNull()
             ?: saved()

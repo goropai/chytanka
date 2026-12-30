@@ -80,6 +80,7 @@ interface Books {
     @Query("UPDATE Book SET missing = :missing WHERE id = :id") suspend fun missing(id: Long, missing: Boolean)
     @Query("UPDATE Book SET title=CASE WHEN named THEN title ELSE :title END, author=CASE WHEN named THEN author ELSE :author END, series=:series, seriesIndex=:index, language=:lang, description=:description, cover=:cover, scanned=1 WHERE id=:id")
     suspend fun meta(id: Long, title: String, author: String, series: String?, index: String?, lang: String?, description: String?, cover: String?)
+    @Query("UPDATE Book SET cover=:cover WHERE id=:id") suspend fun cover(id: Long, cover: String?)
     @Query("UPDATE Book SET title=:title, author=:author, named=:named WHERE id=:id") suspend fun name(id: Long, title: String, author: String, named: Boolean)
     @Query("UPDATE Book SET chapter=:chapter, block=:block, offset=:offset, progress=:progress, opened=:time WHERE id=:id")
     suspend fun position(id: Long, chapter: Int, block: Int, offset: Int, progress: Float, time: Long)

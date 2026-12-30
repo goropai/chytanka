@@ -28,6 +28,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -41,13 +42,18 @@ import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
 import io.github.goropai.chytanka.app
+import io.github.goropai.chytanka.core.book.CoverFinder
+import io.github.goropai.chytanka.core.book.CoverHit
+import io.github.goropai.chytanka.core.translate.GeminiEngine
 import io.github.goropai.chytanka.core.translate.Prompts
 import io.github.goropai.chytanka.data.*
 import io.github.goropai.chytanka.translate.Engines
 import io.github.goropai.chytanka.update.UpdateState
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 /** Кнопки гучності для гортання; активні лише у відкритій книзі. */
@@ -261,16 +267,51 @@ private fun NameDialog(b: Book, close: () -> Unit) {
     val context = LocalContext.current; val app = context.app; val scope = rememberCoroutineScope()
     var title by remember { mutableStateOf(b.title) }; var author by remember { mutableStateOf(b.author) }; var busy by remember { mutableStateOf(false) }; var note by remember { mutableStateOf<String?>(null) }
     val spec = remember { Engines.available(context).let { l -> l.firstOrNull { it.startsWith("geminiFree") } ?: l.firstOrNull() } }
+    var covers by remember { mutableStateOf(false) }; if (covers) { CoverDialog(b.id, title, author) { covers = false }; return }
     fun work(f: suspend () -> Unit) { busy = true; note = null; scope.launch { try { f() } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { note = e.message ?: "Не вдалося" }; busy = false } }
     AlertDialog(close, title = { Text("Назва й автор") }, text = { Column(Modifier.verticalScroll(rememberScrollState())) {
         OutlinedTextField(title, { title = it }, Modifier.fillMaxWidth(), label = { Text("Назва") }, maxLines = 4)
         OutlinedTextField(author, { author = it }, Modifier.fillMaxWidth().padding(top = 8.dp), label = { Text("Автори через кому") }, maxLines = 4)
         Text("Файл: ${b.path.substringAfterLast('/')}", Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodySmall)
         TextButton({ work { app.library.rename(b.id); app.dao.get(b.id)?.let { title = it.title; author = it.author } } }, enabled = !busy) { Text("Визначити з книги") }
-        if (spec != null) { TextButton({ work { app.library.askName(b.id, spec).let { title = it.title; author = it.authors.joinToString(", ") }; note = "Перевірте відповідь і натисніть «Зберегти»." } }, enabled = !busy) { Text("Запитати ШІ") }
-            Text("${Engines.title(spec)}: надішле ім'я файлу й перші сторінки книги.", style = MaterialTheme.typography.bodySmall) }
+        if (spec != null) { TextButton({ work { app.library.askName(b.id, spec).let { title = it.title; if (it.authors.isNotEmpty()) author = it.authors.joinToString(", ") }; note = "Перевірте відповідь і натисніть «Зберегти»." } }, enabled = !busy) { Text("Запитати ШІ") }
+            Text("${Engines.title(spec)}: надішле ім'я файлу, поточну назву й автора та перші сторінки книги.", style = MaterialTheme.typography.bodySmall) }
+        TextButton({ covers = true }, enabled = !busy && title.isNotBlank()) { Text("Знайти обкладинку") }
+        Text("Пошук за назвою й автором в Apple Books та Open Library або своє зображення.", style = MaterialTheme.typography.bodySmall)
         if (busy) LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 8.dp)); note?.let { Text(it, Modifier.padding(top = 8.dp)) }
     } }, confirmButton = { TextButton({ app.scope.launch { if (title.trim() != b.title || author.trim() != b.author) app.dao.get(b.id)?.let { now -> if (title.trim() != now.title || author.trim() != now.author) app.dao.name(b.id, title.trim(), author.trim(), true) } }; close() }, enabled = !busy && title.isNotBlank()) { Text("Зберегти") } }, dismissButton = { TextButton(close) { Text("Скасувати") } })
+}
+
+/** Обкладинки з каталогів за [title] і [author]; торкання ставить вибрану. */
+@Composable
+private fun CoverDialog(id: Long, title: String, author: String, close: () -> Unit) {
+    val context = LocalContext.current; val app = context.app; val scope = rememberCoroutineScope(); val finder = remember { CoverFinder(GeminiEngine.client) }
+    var hits by remember { mutableStateOf<List<CoverHit>?>(null) }; var error by remember { mutableStateOf<String?>(null) }; var busy by remember { mutableStateOf(false) }; var attempt by remember { mutableIntStateOf(0) }
+    LaunchedEffect(attempt) { error = null; hits = null; try { hits = finder.find(title, author) } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { error = e.message ?: "Не вдалося" } }
+    fun put(data: suspend () -> ByteArray?) { busy = true; error = null; scope.launch { try { app.library.setCover(id, data()); close() } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { error = e.message ?: "Не вдалося" }; busy = false } }
+    val pick = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri -> if (uri != null) put { withContext(Dispatchers.IO) { context.contentResolver.openInputStream(uri)?.use { it.readBytes() } } ?: throw java.io.IOException("Не вдалося прочитати зображення") } }
+    AlertDialog(close, title = { Text("Обкладинка") }, text = { Column {
+        val list = hits
+        when {
+            list == null && error == null -> LinearProgressIndicator(Modifier.fillMaxWidth().padding(vertical = 12.dp))
+            list?.isEmpty() == true -> Text("Для «$title» обкладинок не знайдено. Спробуйте змінити назву чи автора або виберіть своє зображення.")
+            list != null -> LazyVerticalGrid(GridCells.Fixed(3), Modifier.fillMaxWidth().heightIn(max = 380.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) { items(list, { it.thumb }) { h -> CoverCell(finder, h, !busy) { put { finder.bytes(h.image) } } } }
+        }
+        if (busy) LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 8.dp))
+        error?.let { Text(it, Modifier.padding(top = 8.dp), color = MaterialTheme.colorScheme.error); if (hits == null) TextButton({ attempt++ }) { Text("Повторити") } }
+        TextButton({ pick.launch(androidx.activity.result.PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }, enabled = !busy) { Text("Своє зображення") }
+        if (remember { app.library.hasChosenCover(id) }) TextButton({ put { null } }, enabled = !busy) { Text("Повернути обкладинку з книги") }
+    } }, confirmButton = {}, dismissButton = { TextButton(close) { Text("Закрити") } })
+}
+
+@Composable
+private fun CoverCell(finder: CoverFinder, h: CoverHit, enabled: Boolean, choose: () -> Unit) {
+    var bad by remember { mutableStateOf(false) }
+    val image by produceState<androidx.compose.ui.graphics.ImageBitmap?>(null) { try { val d = finder.bytes(h.thumb); value = withContext(Dispatchers.Default) { android.graphics.BitmapFactory.decodeByteArray(d, 0, d.size)?.asImageBitmap() }; bad = value == null } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (_: Exception) { bad = true } }
+    Column(Modifier.clickable(enabled = enabled && image != null, onClickLabel = "Поставити обкладинку", onClick = choose)) {
+        Box(Modifier.fillMaxWidth().aspectRatio(.68f).clip(RoundedCornerShape(6.dp)).background(MaterialTheme.colorScheme.secondaryContainer), Alignment.Center) { image?.let { Image(it, null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit) } ?: Text(if (bad) "Немає зображення" else "…", fontSize = 10.sp, textAlign = TextAlign.Center) }
+        Text(h.title, fontSize = 11.sp, lineHeight = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis); Text(h.source, fontSize = 10.sp, lineHeight = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
 }
 
 @Composable

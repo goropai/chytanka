@@ -82,7 +82,33 @@
   // Точне відновлення позиції: рядок стає першим на екрані.
   function top(r) { if (scroll) { const l = r.getClientRects(), q = l[l.length - 1] || r.getBoundingClientRect(); setPos(Math.max(0, q.top + pos())); } else reveal(r, false, true); }
 
+  // Автопрокрутка: speed - пікселів за секунду, auto - режим увімкнено (торкання тоді не гортає, а зупиняє).
+  let auto = false, speed = 0, loop = 0, y = 0, set = -1, last = 0, hold = 0, told = 0, since = 0, touch = false;
+  function tick(t) {
+    if (!speed) { loop = 0; return; }
+    loop = requestAnimationFrame(tick); const dt = Math.min(100, Math.max(0, t - last)); last = t;
+    if (!scroll || touch) { set = -1; return; }
+    const p = pos();
+    if (set < 0) y = set = p; else if (Math.abs(p - set) > 1.5) { y = set = p; hold = Math.max(hold, t + 300); since = 0; } // стрічка ще котиться після пальця
+    if (t < hold) return;
+    const max = root().scrollHeight - H;
+    if (y >= max - 1) { // кінець розділу: лишаємо час дочитати останній екран
+      const e = blocks[blocks.length - 1], rest = Math.min(H, e ? Math.max(0, e.getBoundingClientRect().bottom) : H) * 0.7;
+      if (!since) since = t; else if (t - since > rest / speed * 1000) { speed = 0; since = 0; tell(); J.onEdge(1); }
+      return;
+    }
+    y = Math.min(max, y + speed * dt / 1000); root().scrollTop = y; set = y;
+    if (t - told > 3000) { told = t; tell(); }
+  }
+  function tell() { page = Math.min(pages - 1, Math.round(pos() / H)); const h = here(); J.onPage(page, pages, h[0], h[1], h[2]); }
+  addEventListener('touchstart', () => { touch = true; }, { passive: true });
+  for (const n of ['touchend', 'touchcancel']) addEventListener(n, e => { if (!e.touches.length) { touch = false; hold = performance.now() + 150; } }, { passive: true });
+
   const api = window.R = {
+    auto(v, on, wait) {
+      const stop = speed && !v; auto = on; speed = v; if (wait) hold = performance.now() + 200 * H / Math.max(1, v);
+      if (v && !loop) { last = performance.now(); set = -1; since = 0; loop = requestAnimationFrame(tick); } else if (stop && scroll) tell();
+    },
     start(o) {
       blocks = Array.from(document.querySelectorAll('[data-b]')); layout();
       if (o.anchor && api.anchor(o.anchor)) return J.onReady();
@@ -135,9 +161,10 @@
     if (e.target.tagName === 'IMG' && e.target.naturalWidth > 120) return J.onImage(e.target.src);
     const c = document.caretRangeFromPoint(e.clientX, e.clientY); const p = c && locate(c.startContainer, c.startOffset);
     if (p) for (const q of quotes) { const after = p[0] > q.sb || p[0] === q.sb && p[1] >= q.so, before = p[0] < q.eb || p[0] === q.eb && p[1] <= q.eo; if (after && before) return J.onQuote(q.id); }
+    if (auto) return J.onMenu();
     const x = e.clientX / W; if (x < 0.28) turn(-1); else if (x > 0.72) turn(1); else J.onMenu();
   });
-  addEventListener('scroll', () => { if (scroll) { page = Math.min(pages - 1, Math.round(pos() / H)); report(); } else if (!anim || pos() % W === 0) return; }, { passive: true });
+  addEventListener('scroll', () => { if (scroll) { page = Math.min(pages - 1, Math.round(pos() / H)); if (!speed) report(); } else if (!anim || pos() % W === 0) return; }, { passive: true });
   let rs = 0, lw = 0;
   addEventListener('resize', () => { clearTimeout(rs); rs = setTimeout(() => { if (!blocks.length || lw === innerWidth * 1e5 + innerHeight) return; if (!sized()) return; lw = innerWidth * 1e5 + innerHeight; settle(keep()); }, 120); });
   addEventListener('load', () => { const o = JSON.parse(document.documentElement.dataset.start); (document.fonts ? document.fonts.ready : Promise.resolve()).then(() => requestAnimationFrame(function go() { if (!sized()) { setTimeout(go, 50); return; } lw = innerWidth * 1e5 + innerHeight; api.start(o); })); });

@@ -26,6 +26,8 @@ data class Settings(
     val fontSize: Int = 18, val lineHeight: Int = 150, val margin: Int = 20, val font: String = "serif", val justify: Boolean = true, val hyphens: Boolean = true,
     val publisherStyles: Boolean = true, val scroll: Boolean = false, val brightness: Int = -1, val keepScreen: Boolean = true, val volumeKeys: Boolean = true, val orientation: String = "auto",
     val sort: String = "opened", val grid: Boolean = false, val allAudio: Boolean = false, val servicePages: Boolean = false,
+    /** Рівень швидкості автопрокрутки: на сторінках PDF текст дрібніший, тож і рівень окремий. */
+    val autoText: Int = 12, val autoPdf: Int = 8,
     val ttsSpeed: Float = 1f, val ttsPitch: Float = 1f, val ttsVoices: Map<String, String> = emptyMap(),
     /** geminiFree | geminiPaid | claude */
     val engine: String = "geminiFree", val geminiFreeModel: String = "gemini-helium", val geminiPaidModel: String = "gemini-4-carbon", val geminiFlex: Boolean = true, val geminiThinking: String = "medium", val claudeModel: String = "claude-opus-5-6",
@@ -47,7 +49,7 @@ class Prefs(context: Context) {
             fontSize = p.getInt("fontSize", d.fontSize), lineHeight = p.getInt("lineHeight", d.lineHeight), margin = p.getInt("margin", d.margin), font = p.getString("font", d.font)!!,
             justify = p.getBoolean("justify", d.justify), hyphens = p.getBoolean("hyphens", d.hyphens), publisherStyles = p.getBoolean("publisherStyles", d.publisherStyles), scroll = p.getBoolean("scroll", d.scroll),
             brightness = p.getInt("brightness", d.brightness), keepScreen = p.getBoolean("keepScreen", d.keepScreen), volumeKeys = p.getBoolean("volumeKeys", d.volumeKeys), orientation = p.getString("orientation", d.orientation)!!,
-            sort = p.getString("sort", d.sort)!!, grid = p.getBoolean("grid", d.grid), allAudio = p.getBoolean("allAudio", d.allAudio), servicePages = p.getBoolean("servicePages", d.servicePages),
+            sort = p.getString("sort", d.sort)!!, grid = p.getBoolean("grid", d.grid), allAudio = p.getBoolean("allAudio", d.allAudio), servicePages = p.getBoolean("servicePages", d.servicePages), autoText = p.getInt("autoText", d.autoText), autoPdf = p.getInt("autoPdf", d.autoPdf),
             ttsSpeed = p.getFloat("ttsSpeed", d.ttsSpeed), ttsPitch = p.getFloat("ttsPitch", d.ttsPitch),
             ttsVoices = p.getStringSet("ttsVoices", emptySet())!!.filter { '=' in it }.associate { it.substringBefore('=') to it.substringAfter('=') },
             engine = p.getString("engine", d.engine)!!, geminiFreeModel = p.getString("geminiFreeModel", d.geminiFreeModel)!!, geminiPaidModel = p.getString("geminiPaidModel", d.geminiPaidModel)!!, geminiFlex = p.getBoolean("geminiFlex", d.geminiFlex), geminiThinking = p.getString("geminiThinking", d.geminiThinking)!!, claudeModel = p.getString("claudeModel", d.claudeModel)!!,
@@ -60,7 +62,7 @@ class Prefs(context: Context) {
         val s = change(state.value); state.value = s
         p.edit().putString("theme", s.theme.name).putString("appDark", s.appDark).putInt("fontSize", s.fontSize).putInt("lineHeight", s.lineHeight).putInt("margin", s.margin).putString("font", s.font)
             .putBoolean("justify", s.justify).putBoolean("hyphens", s.hyphens).putBoolean("publisherStyles", s.publisherStyles).putBoolean("scroll", s.scroll).putInt("brightness", s.brightness).putBoolean("keepScreen", s.keepScreen)
-            .putBoolean("volumeKeys", s.volumeKeys).putString("orientation", s.orientation).putString("sort", s.sort).putBoolean("grid", s.grid).putBoolean("allAudio", s.allAudio).putBoolean("servicePages", s.servicePages).putFloat("ttsSpeed", s.ttsSpeed).putFloat("ttsPitch", s.ttsPitch)
+            .putBoolean("volumeKeys", s.volumeKeys).putString("orientation", s.orientation).putString("sort", s.sort).putBoolean("grid", s.grid).putBoolean("allAudio", s.allAudio).putBoolean("servicePages", s.servicePages).putInt("autoText", s.autoText).putInt("autoPdf", s.autoPdf).putFloat("ttsSpeed", s.ttsSpeed).putFloat("ttsPitch", s.ttsPitch)
             .putStringSet("ttsVoices", s.ttsVoices.map { "${it.key}=${it.value}" }.toSet()).putString("engine", s.engine).putString("geminiFreeModel", s.geminiFreeModel).putString("geminiPaidModel", s.geminiPaidModel).putBoolean("geminiFlex", s.geminiFlex).putString("geminiThinking", s.geminiThinking)
             .putString("claudeModel", s.claudeModel).putBoolean("offlineFallback", s.offlineFallback).putString("target", s.target).putBoolean("review", s.review)
             .putBoolean("autoUpdate", s.autoUpdate).putString("skippedVersion", s.skippedVersion).apply()

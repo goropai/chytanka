@@ -140,6 +140,7 @@ class TtsService : Service() {
             val out = ArrayList<Sentence>(); it.setText(text)
             var s = it.first(); var e = it.next()
             while (e != BreakIterator.DONE) {
+                while (e < text.length && Spoken.continues(text.substring(s, e), language)) e = it.next()
                 // Синтезатор не приймає довгих рядків, тож ділимо їх на межі слова.
                 var from = s
                 while (from < e) {
