@@ -46,9 +46,10 @@ class MainActivity : ComponentActivity() {
             i.action == Intent.ACTION_VIEW && i.data != null -> import(i.data!!)
             i.getBooleanExtra("audio", false) -> routes.tryEmit(Route.Audio)
             i.getBooleanExtra("translations", false) -> routes.tryEmit(Route.Translations)
+            i.getLongExtra("ocr", 0) > 0 -> routes.tryEmit(Route.Ocr(i.getLongExtra("ocr", 0)))
             i.getLongExtra("open", 0) > 0 -> routes.tryEmit(Route.Read(i.getLongExtra("open", 0)))
         }
-        i.data = null; i.removeExtra("open"); i.removeExtra("audio"); i.removeExtra("translations")
+        i.data = null; i.removeExtra("open"); i.removeExtra("audio"); i.removeExtra("ocr"); i.removeExtra("translations")
     }
 
     /** Файл з іншого застосунку копіюємо до власної теки, бо доступ до нього тимчасовий. */

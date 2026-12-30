@@ -88,7 +88,7 @@ object Engines {
     /** Рушій і модель одним рядком: «geminiFree/gemini-helium». «geminiFlex» - платний ключ за тарифом Flex. */
     fun spec(s: Settings, engine: String = if (s.engine == "geminiPaid" && s.geminiFlex) "geminiFlex" else s.engine) = "$engine/${modelOf(engine, s)}"
 
-    fun forSpec(c: Context, spec: String): LlmEngine? { val (e, m) = spec.split('/', limit = 2); return c.app.prefs.key(keyName(e)).takeIf { it.isNotBlank() }?.let { create(e, m, it, c.app.prefs.now.geminiThinking) } }
+    fun forSpec(c: Context, spec: String, thinking: String = c.app.prefs.now.geminiThinking): LlmEngine? { val (e, m) = spec.split('/', limit = 2); return c.app.prefs.key(keyName(e)).takeIf { it.isNotBlank() }?.let { create(e, m, it, thinking) } }
 
     fun title(spec: String): String {
         val (e, m) = spec.split('/', limit = 2)

@@ -14,6 +14,7 @@ import com.tom_roush.pdfbox.text.TextPosition
 import com.tom_roush.pdfbox.util.Vector
 import io.github.goropai.chytanka.core.book.BookMetadata
 import io.github.goropai.chytanka.core.book.guessLanguage
+import io.github.goropai.chytanka.core.convert.NoTextLayer
 import io.github.goropai.chytanka.core.convert.PdfImage
 import io.github.goropai.chytanka.core.convert.PdfLine
 import io.github.goropai.chytanka.core.convert.PdfOutline
@@ -25,23 +26,38 @@ import java.io.StringWriter
 
 /** PDF → EPUB. Кодування зображень залежить від платформи, тому передається ззовні. */
 object PdfExtract {
-    fun toEpub(source: File, target: File, tempDir: File, encode: (PDImageXObject) -> ByteArray?, onPage: (Int, Int) -> Unit = { _, _ -> }) {
-        PDDocument.load(source, "", MemoryUsageSetting.setupMixed(48L shl 20).setTempDir(tempDir)).use { doc ->
+    private fun load(source: File, tempDir: File) = PDDocument.load(source, "", MemoryUsageSetting.setupMixed(48L shl 20).setTempDir(tempDir))
+
+    private fun blank(doc: PDDocument, n: Int) = runCatching { Collector({ null }, HashMap()).page(doc, n) }.getOrElse { if (it is InterruptedException) throw it; null }.let { p -> p == null || p.lines.sumOf { l -> l.text.count(Char::isLetterOrDigit) } < 20 }
+
+    /** Номери сторінок (з нуля) без текстового шару та кількість усіх сторінок. */
+    fun textless(source: File, tempDir: File, onPage: (Int, Int) -> Unit = { _, _ -> }): Pair<List<Int>, Int> = load(source, tempDir).use { doc ->
+        (1..doc.numberOfPages).filter { n -> onPage(n, doc.numberOfPages); blank(doc, n) }.map { it - 1 } to doc.numberOfPages
+    }
+
+    /** [scans] - розпізнані сторінки за номером з нуля: вони замінюють відповідні сторінки PDF. */
+    fun toEpub(source: File, target: File, tempDir: File, encode: (PDImageXObject) -> ByteArray?, scans: Map<Int, PdfPageText> = emptyMap(), onPage: (Int, Int) -> Unit = { _, _ -> }) {
+        load(source, tempDir).use { doc ->
+            val count = doc.numberOfPages
+            // Скан видно за кількома сторінками; тоді не витрачаємо час на розкодування всіх знімків.
+            if (scans.isEmpty() && count > 0 && (0 until 12).map { 1 + it * (count - 1) / 11 }.distinct().all { blank(doc, it) } && (1..count).all { onPage(it, count); blank(doc, it) }) throw NoTextLayer()
             val seen = HashMap<COSBase, Int>()
             val pages = ArrayList<PdfPageText>()
             for (n in 1..doc.numberOfPages) {
                 onPage(n, doc.numberOfPages)
-                pages += runCatching { Collector(encode, seen).page(doc, n) }.getOrElse { if (it is InterruptedException) throw it; PdfPageText(emptyList(), emptyList(), 600f, 800f) }
+                pages += scans[n - 1] ?: runCatching { Collector(encode, seen).page(doc, n) }.getOrElse { if (it is InterruptedException) throw it; PdfPageText(emptyList(), emptyList(), 600f, 800f) }
             }
             val outline = ArrayList<PdfOutline>()
             runCatching { doc.documentCatalog.documentOutline?.let { walk(doc, it, 0, outline) } }
             val info = doc.documentInformation
             val name = source.nameWithoutExtension
             val title = info?.title?.trim()?.takeIf { t -> t.length > 3 && !t.contains(Regex("(?i)untitled|\\.(docx?|indd|pdf|qxd)|microsoft word")) } ?: name
-            val meta = BookMetadata(title, listOfNotNull(info?.author?.trim()?.ifBlank { null }), guessLanguage(pages.drop(pages.size / 3).take(20).joinToString(" ") { p -> p.lines.joinToString(" ") { it.text } }))
-            PdfReflow(pages, outline, meta).write(target)
+            val meta = BookMetadata(title, listOfNotNull(info?.author?.trim()?.ifBlank { null }), guessLanguage(pages.drop(pages.size / 3).take(20).joinToString(" ") { p -> p.blocks?.joinToString(" ") { it.html.replace(tags, " ") } ?: p.lines.joinToString(" ") { it.text } }))
+            PdfReflow(pages, outline, meta, scans.isNotEmpty()).write(target)
         }
     }
+
+    private val tags = Regex("<[^>]*>")
 
     private fun walk(doc: PDDocument, node: PDOutlineNode, depth: Int, out: MutableList<PdfOutline>) {
         for (i in node.children()) {

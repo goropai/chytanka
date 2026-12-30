@@ -53,7 +53,7 @@ object Keys { @Volatile var active = false; val page = MutableSharedFlow<Int>(ex
 
 sealed interface Route {
     data object Home : Route; data object Audio : Route; data object Translations : Route; data object Settings : Route
-    data class Read(val id: Long) : Route; data class Pdf(val id: Long) : Route; data class Preview(val job: Long) : Route; data class Player(val id: Long) : Route
+    data class Read(val id: Long) : Route; data class Pdf(val id: Long) : Route; data class Preview(val job: Long) : Route; data class Player(val id: Long) : Route; data class Ocr(val id: Long) : Route
 }
 
 enum class Section(val title: String, val icon: ImageVector) {
@@ -84,7 +84,8 @@ fun AppUi(routes: Flow<Route>) {
                 is Route.Player -> PlayerScreen(top.id) { back() }
                 Route.Translations -> TranslationsScreen({ back() }, { go(Route.Preview(it)) }, { go(Route.Read(it)) }, { go(Route.Settings) })
                 Route.Settings -> SettingsScreen { back() }
-                is Route.Read -> key(top) { BookGate(top.id, { back() }, { go(Route.Settings) }, { go(Route.Translations) }, { stack[stack.lastIndex] = Route.Pdf(top.id) }) }
+                is Route.Read -> key(top) { BookGate(top.id, { back() }, { go(Route.Settings) }, { go(Route.Translations) }, { stack[stack.lastIndex] = Route.Pdf(top.id) }) { stack[stack.lastIndex] = Route.Ocr(top.id) } }
+                is Route.Ocr -> key(top) { OcrScreen(top.id, { back() }, { stack[stack.lastIndex] = Route.Read(top.id) }, { go(Route.Settings) }) }
                 is Route.Preview -> key(top) { ReaderScreen(0, top.job, { back() }, {}, null) }
                 is Route.Pdf -> key(top) { PdfScreen(top.id, { back() }) { stack[stack.lastIndex] = Route.Read(top.id) } }
             }
@@ -96,10 +97,10 @@ fun AppUi(routes: Flow<Route>) {
 }
 
 @Composable
-private fun BookGate(id: Long, back: () -> Unit, settings: () -> Unit, translations: () -> Unit, pages: () -> Unit) {
+private fun BookGate(id: Long, back: () -> Unit, settings: () -> Unit, translations: () -> Unit, pages: () -> Unit, recognize: () -> Unit) {
     val app = LocalContext.current.app; var ask by remember { mutableStateOf(false) }
     val book by remember { app.dao.watch(id) }.collectAsStateWithLifecycle(null)
-    ReaderScreen(id, 0, back, { ask = true }, if (book?.format == "pdf") { { app.scope.launch { app.dao.textMode(id, false) }; pages() } } else null)
+    ReaderScreen(id, 0, back, { ask = true }, if (book?.format == "pdf") { { app.scope.launch { app.dao.textMode(id, false) }; pages() } } else null, recognize)
     if (ask) book?.let { TranslateBookDialog(it, { ask = false }, settings, translations) }
 }
 
@@ -234,6 +235,7 @@ private fun BookSheet(b: Book, shelves: List<Shelf>, links: List<ShelfBook>, clo
         if (b.trashed) { act("Відновити", Icons.Default.Restore) { set { it.copy(trashed = false) }; close() }; act("Видалити файл назавжди", Icons.Default.DeleteForever) { confirm = true } } else {
             act("Перекласти", Icons.Default.Translate) { translate = true }
             if (b.format == "pdf") act("Читати як текст", Icons.AutoMirrored.Filled.Article) { scope.launch { app.dao.textMode(b.id, true); close(); go(Route.Read(b.id)) } }
+            if (b.format == "pdf") act("Розпізнати текст", Icons.Default.DocumentScanner) { close(); go(Route.Ocr(b.id)) }
             act("Вибране", Icons.Default.Star, b.favorite) { set { it.copy(favorite = !it.favorite) } }
             act("Хочу прочитати", Icons.Default.Schedule, b.toRead) { set { it.copy(toRead = !it.toRead) } }
             act("Прочитано", Icons.Default.DoneAll, b.haveRead) { set { it.copy(haveRead = !it.haveRead) } }

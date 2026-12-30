@@ -10,17 +10,22 @@ import kotlin.math.roundToInt
 
 class PdfLine(val text: String, val x: Float, val y: Float, val right: Float, val size: Float, val bold: Boolean, val mono: Boolean)
 class PdfImage(val data: ByteArray, val y: Float)
-class PdfPageText(val lines: List<PdfLine>, val images: List<PdfImage>, val width: Float, val height: Float)
+/** Готовий блок сторінки, яку прочитав ШІ. type: heading, text, image; [open] - продовження абзацу з попередньої сторінки. */
+class PdfBlock(val type: String, val html: String, val level: Int, val open: Boolean, val data: ByteArray?)
+class PdfPageText(val lines: List<PdfLine>, val images: List<PdfImage>, val width: Float, val height: Float, val blocks: List<PdfBlock>? = null)
+/** Сторінки - лише зображення: спершу їх треба розпізнати. */
+class NoTextLayer : IOException("У PDF немає текстового шару: це скановані сторінки. Спершу розпізнайте текст: меню книги → «Розпізнати текст».")
 /** Пункт закладок PDF: назва, номер сторінки з нуля, рівень. */
 class PdfOutline(val title: String, val page: Int, val depth: Int)
 
 /** Відновлює абзаци, заголовки й код із рядків PDF та складає з них EPUB. */
-class PdfReflow(private val pages: List<PdfPageText>, private val outline: List<PdfOutline>, private val meta: BookMetadata) {
+class PdfReflow(private val pages: List<PdfPageText>, private val outline: List<PdfOutline>, private val meta: BookMetadata, private val scanned: Boolean = false) {
     private sealed class Item {
         class Para(val sb: StringBuilder, val size: Float, var bold: Boolean, val page: Int, var last: PdfLine, var lines: Int = 1) : Item()
         class Code(val sb: StringBuilder, val left: Float, var last: PdfLine, val page: Int) : Item()
         class Image(val data: ByteArray) : Item()
         class PageMark(val page: Int) : Item()
+        class Ready(var html: String, val level: Int, val page: Int) : Item()
     }
 
     /** Розмір основного тексту. */
@@ -28,11 +33,12 @@ class PdfReflow(private val pages: List<PdfPageText>, private val outline: List<
 
     fun write(out: File) {
         val chars = pages.sumOf { p -> p.lines.sumOf { it.text.length } }
-        if (chars < pages.size * 20) throw IOException("У PDF немає текстового шару: це скановані сторінки")
+        if (chars < pages.size * 20 && pages.none { it.blocks != null }) { if (scanned) throw IOException("На сторінках не знайдено тексту") else throw NoTextLayer() }
         val noise = runningHeads()
         val items = ArrayList<Item>()
         pages.forEachIndexed { n, page ->
             items += Item.PageMark(n)
+            if (page.blocks != null) { page.blocks.forEach { ready(items, it, n) }; return@forEachIndexed }
             val lines = page.lines.filter { it.text.isNotBlank() && !isNoise(it, page, noise) }
             val leading = median(lines.zipWithNext { a, b -> b.y - a.y }.filter { it > 0 && it < 40 }) ?: (body * 1.25f)
             val right = lines.filter { it.size in body * .9f..body * 1.1f }.map { it.right }.sorted().let { if (it.isEmpty()) page.width else it[(it.size * .9).toInt().coerceAtMost(it.size - 1)] }
@@ -45,6 +51,15 @@ class PdfReflow(private val pages: List<PdfPageText>, private val outline: List<
             pending.forEach { items += Item.Image(it.data) }
         }
         emit(items, body, out)
+    }
+
+    private fun ready(items: MutableList<Item>, b: PdfBlock, page: Int) {
+        if (b.type == "image") { b.data?.let { items += Item.Image(it) }; return }
+        val prev = items.lastOrNull { it !is Item.PageMark && it !is Item.Image }
+        if (b.open && b.html.startsWith("<p>") && prev is Item.Ready && prev.level == 0 && prev.page >= page - 1 && prev.html.endsWith("</p>")) {
+            val head = prev.html.removeSuffix("</p>").trimEnd(); val tail = b.html.removePrefix("<p>").trimStart()
+            prev.html = if (head.endsWith("-") && head.getOrNull(head.length - 2)?.isLetter() == true && tail.firstOrNull()?.isLowerCase() == true) head.dropLast(1) + tail else "$head $tail"
+        } else items += Item.Ready(b.html, if (b.type == "heading") b.level.coerceIn(1, 5) else 0, page)
     }
 
     private fun add(items: MutableList<Item>, l: PdfLine, page: Int, leading: Float, right: Float, columns: Map<Int, List<PdfLine>>) {
@@ -126,6 +141,9 @@ class PdfReflow(private val pages: List<PdfPageText>, private val outline: List<
         // Розділи беремо із закладок PDF, а без них - із найбільших заголовків.
         val starts = outline.filter { it.depth <= 1 && it.page in pages.indices }.sortedBy { it.page }.distinctBy { it.page to norm(it.title) }.toMutableList()
         val bySize = if (starts.size >= 2) emptySet() else sizes.filter { s -> items.count { it is Item.Para && heading(it) && (it.size * 2).roundToInt() == s } >= 3 }.take(1).toSet()
+        // У сторінках від ШІ розділ починає найвищий рівень заголовків, який трапляється не раз.
+        val ready = items.filterIsInstance<Item.Ready>().filter { it.level > 0 }
+        val top = if (starts.size >= 2) 0 else (1..5).firstOrNull { n -> ready.count { it.level == n } >= 2 } ?: ready.minOfOrNull { it.level } ?: 0
         EpubWriter(out.outputStream(), meta).run {
             val sb = StringBuilder(); var title: String? = null; var depth = 0
             fun flush() { if (sb.isNotBlank()) chapter(title, sb.toString(), depth); sb.clear(); title = null }
@@ -137,7 +155,7 @@ class PdfReflow(private val pages: List<PdfPageText>, private val outline: List<
                     // Не знайдені на сторінці заголовки відкривають розділ наступною сторінкою.
                     pageStarts = starts.filter { it.page == i.page }
                     starts.removeAll(pageStarts)
-                    pageStarts.firstOrNull { o -> items.none { it is Item.Para && it.page == i.page && heading(it) && matches(norm(o.title), norm(it.sb.toString())) } }?.let { open(it); pageStarts = pageStarts - it }
+                    pageStarts.firstOrNull { o -> items.none { it is Item.Para && it.page == i.page && heading(it) && matches(norm(o.title), norm(it.sb.toString())) || it is Item.Ready && it.page == i.page && it.level > 0 && matches(norm(o.title), norm(plain(it.html))) } }?.let { open(it); pageStarts = pageStarts - it }
                     if (sb.length > 400_000) flush()
                 }
                 is Item.Para -> {
@@ -151,12 +169,19 @@ class PdfReflow(private val pages: List<PdfPageText>, private val outline: List<
                         sb.append("<h$level>${esc(text)}</h$level>")
                     } else sb.append(if (i.bold) "<p><b>${esc(dots(text))}</b></p>" else "<p>${esc(dots(text))}</p>")
                 }
+                is Item.Ready -> if (i.level > 0) {
+                    val text = plain(i.html); val n = norm(text); val o = pageStarts.firstOrNull { matches(norm(it.title), n) }
+                    if (o != null) { open(o); pageStarts = pageStarts - o } else if (top > 0 && i.level <= top) { flush(); title = text; depth = 0 }
+                    sb.append("<h${i.level}>${i.html}</h${i.level}>")
+                } else sb.append(i.html)
                 is Item.Code -> sb.append("<pre>${esc(i.sb.toString())}</pre>")
                 is Item.Image -> sb.append("<p class=\"center\"><img src=\"${image("p${imageNo++}", i.data, imageNo == 1)}\" alt=\"\"/></p>")
             }
             flush(); finish()
         }
     }
+
+    private fun plain(html: String) = org.jsoup.Jsoup.parseBodyFragment(html).text()
 
     private fun matches(a: String, b: String) = a.isNotEmpty() && b.isNotEmpty() && (a.contains(b) && b.length > 3 || b.contains(a))
 

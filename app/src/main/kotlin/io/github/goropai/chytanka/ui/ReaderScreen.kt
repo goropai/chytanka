@@ -55,6 +55,7 @@ import io.github.goropai.chytanka.data.*
 import io.github.goropai.chytanka.translate.QuickTranslate
 import io.github.goropai.chytanka.tts.TtsService
 import kotlinx.coroutines.*
+import io.github.goropai.chytanka.core.convert.NoTextLayer
 import java.io.File
 import kotlin.math.roundToInt
 
@@ -144,8 +145,8 @@ class ReaderState(private val context: Context, val bookId: Long, val file: File
 }
 
 @Composable
-fun ReaderScreen(bookId: Long, previewId: Long, onClose: () -> Unit, onTranslate: (Long) -> Unit, onPdfPages: (() -> Unit)?) {
-    val context = LocalContext.current; val scope = rememberCoroutineScope()
+fun ReaderScreen(bookId: Long, previewId: Long, onClose: () -> Unit, onTranslate: (Long) -> Unit, onPdfPages: (() -> Unit)?, onRecognize: () -> Unit = {}) {
+    val context = LocalContext.current; val scope = rememberCoroutineScope(); var scan by remember { mutableStateOf(false) }
     var state by remember { mutableStateOf<ReaderState?>(null) }; var error by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(bookId, previewId) {
         try {
@@ -155,7 +156,7 @@ fun ReaderScreen(bookId: Long, previewId: Long, onClose: () -> Unit, onTranslate
             if (b != null) b = context.app.dao.get(bookId) // нове перетворення могло перенести місце читання
             state = ReaderState(context.applicationContext, bookId, file, epub, scope, b)
             if (b != null) context.app.dao.opened(b.id, System.currentTimeMillis())
-        } catch (e: CancellationException) { throw e } catch (e: Exception) { error = e.message ?: "Не вдалося відкрити книгу" }
+        } catch (e: CancellationException) { throw e } catch (e: NoTextLayer) { scan = true; error = "Ця книга складається зі знімків сторінок. Щоб читати її як текст, слухати чи перекладати, спершу розпізнайте текст." } catch (e: Exception) { error = e.message ?: "Не вдалося відкрити книгу" }
     }
     DisposableEffect(Unit) { onDispose { state?.save(); state?.book?.close() } }
     val s = state
@@ -163,6 +164,7 @@ fun ReaderScreen(bookId: Long, previewId: Long, onClose: () -> Unit, onTranslate
         BackHandler(onBack = onClose)
         if (error != null) Column(Modifier.padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             Text(error!!); Spacer(Modifier.height(16.dp))
+            if (scan) Button(onRecognize) { Text("Розпізнати текст") }
             if (onPdfPages != null) Button(onPdfPages) { Text("Відкрити сторінки PDF") }
             TextButton(onClose) { Text("Назад") }
         } else Column(horizontalAlignment = Alignment.CenterHorizontally) {

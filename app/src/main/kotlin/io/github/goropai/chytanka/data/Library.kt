@@ -14,6 +14,7 @@ import io.github.goropai.chytanka.core.book.EpubBook
 import io.github.goropai.chytanka.core.book.Place
 import io.github.goropai.chytanka.core.book.Relocator
 import io.github.goropai.chytanka.core.convert.Converters
+import io.github.goropai.chytanka.ocr.OcrStore
 import io.github.goropai.chytanka.pdf.PdfExtract
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -157,7 +158,8 @@ class Library(private val context: Context, private val dao: Books) {
         val f = File(b.path)
         if (!f.exists()) throw IOException("Файл не знайдено: ${b.path}")
         if (b.format == "epub") return f
-        val out = File(epubs, "${b.id}-${f.length()}-${f.lastModified()}-v$CONVERTER.epub")
+        val ocr = if (b.format == "pdf") OcrStore(context, b).stamp else null
+        val out = File(epubs, "${b.id}-${f.length()}-${f.lastModified()}-v$CONVERTER${ocr?.let { "-o$it" }.orEmpty()}.epub")
         return convertLock.withLock {
             if (!out.exists()) {
                 runInterruptible(Dispatchers.IO) { if (b.format == "pdf") pdf(f, out, b) else Converters.toEpub(f, out) }
@@ -179,6 +181,13 @@ class Library(private val context: Context, private val dao: Books) {
         } }
     } catch (e: CancellationException) { throw e } catch (e: Exception) { android.util.Log.w("Library", "Місця не перенесено", e) } }
 
+    /** Номери сторінок PDF без текстового шару та кількість усіх сторінок. */
+    suspend fun textless(b: Book): Pair<List<Int>, Int> = convertLock.withLock { runInterruptible(Dispatchers.IO) {
+        PDFBoxResourceLoader.init(context); val tmp = File(context.cacheDir, "pdf").apply { mkdirs() }
+        try { PdfExtract.textless(File(b.path), tmp) { n, total -> if (Thread.interrupted()) throw InterruptedException(); converting.value = n.toFloat() / total } }
+        finally { converting.value = null; tmp.listFiles()?.forEach { it.delete() } }
+    } }
+
     private fun pdf(f: File, out: File, b: Book) {
         PDFBoxResourceLoader.init(context)
         val tmp = File(context.cacheDir, "pdf").apply { mkdirs() }; val part = File(out.path + ".part")
@@ -191,7 +200,7 @@ class Library(private val context: Context, private val dao: Books) {
                     if (img.suffix == "jpg") bmp.compress(Bitmap.CompressFormat.JPEG, 88, o) else bmp.compress(Bitmap.CompressFormat.PNG, 100, o)
                     bmp.recycle(); o.toByteArray()
                 }.getOrNull()
-            }) { n, total -> if (Thread.interrupted()) throw InterruptedException(); converting.value = n.toFloat() / total }
+            }, OcrStore(context, b).let { if (it.stamp != null) it.pages() else emptyMap() }) { n, total -> if (Thread.interrupted()) throw InterruptedException(); converting.value = n.toFloat() / total }
             part.renameTo(out)
         } finally { converting.value = null; part.delete(); tmp.listFiles()?.forEach { it.delete() } }
     }

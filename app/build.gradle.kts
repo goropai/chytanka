@@ -18,9 +18,10 @@ android {
         minSdk = 26
         // 34: з targetSdk 35 Android обмежує фонові служби передавання даних шістьма годинами на добу, а переклад великої книги може тривати довше.
         targetSdk = 34
-        versionCode = 3
-        versionName = "0.1.2"
+        versionCode = 4
+        versionName = "0.1.3"
         buildConfigField("String", "UPDATE_REPO", "\"goropai/chytanka\"")
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }
     signingConfigs {
@@ -33,6 +34,8 @@ android {
         debug { applicationIdSuffix = ".debug"; versionNameSuffix = "-debug" }
         release { isMinifyEnabled = false; signingConfig = signingConfigs.findByName("release") }
     }
+    // Перевірка розпізнавання на пристрої читає ті самі тестові книги, що й ручне тестування.
+    sourceSets { getByName("androidTest").assets.directories.add("../qa/books") }
     buildFeatures { compose = true; buildConfig = true }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     packaging.resources.excludes += setOf("META-INF/{AL2.0,LGPL2.1,DEPENDENCIES,LICENSE*,NOTICE*,INDEX.LIST}", "META-INF/versions/9/OSGI-INF/MANIFEST.MF")
@@ -54,6 +57,9 @@ dependencies {
     implementation(libs.media3.session)
     implementation(libs.mlkit.translate)
     implementation(libs.pdfbox.android)
+    implementation(libs.tesseract)
     implementation(libs.coil.compose)
     implementation(libs.coroutines.android)
+    androidTestImplementation(libs.androidx.test.runner)
+    androidTestImplementation(libs.junit)
 }

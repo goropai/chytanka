@@ -132,6 +132,15 @@ class JobTest {
         }
     }
 
+    @Test fun geminiSendsPageImage() = runBlocking {
+        MockWebServer().use { s ->
+            s.start(); s.enqueue(MockResponse(body = """{"candidates":[{"content":{"parts":[{"text":"{\"blocks\":[]}"}]},"finishReason":"STOP"}]}"""))
+            GeminiEngine("KEY", "gemini-helium", true, s.url("/").toString().trimEnd('/')).look(PageReader.system, "u", byteArrayOf(1, 2, 3), PageReader.schema)
+            val parts = Json.parseToJsonElement(s.takeRequest().body!!.utf8()).jsonObject["contents"]!!.jsonArray[0].jsonObject["parts"]!!.jsonArray
+            assertEquals("AQID", parts[0].jsonObject["inlineData"]!!.jsonObject["data"]!!.jsonPrimitive.content); assertEquals("u", parts[1].jsonObject["text"]!!.jsonPrimitive.content)
+        }
+    }
+
     @Test fun geminiFlexAndThinking() = runBlocking {
         MockWebServer().use { s ->
             s.start(); val url = s.url("/").toString().trimEnd('/')

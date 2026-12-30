@@ -32,10 +32,18 @@ class GeminiEngine(
     override val maxChars = if (free) 14_000 else 9_000
     override val parallelism = if (free) 1 else 3
 
-    override suspend fun complete(system: String, user: String, schema: JsonObject): LlmReply {
+    override suspend fun complete(system: String, user: String, schema: JsonObject) = ask(system, user, null, schema)
+
+    /** Запит із зображенням JPEG. */
+    suspend fun look(system: String, user: String, jpeg: ByteArray, schema: JsonObject) = ask(system, user, jpeg, schema)
+
+    private suspend fun ask(system: String, user: String, jpeg: ByteArray?, schema: JsonObject): LlmReply {
         val body = buildJsonObject {
             putJsonObject("systemInstruction") { putJsonArray("parts") { addJsonObject { put("text", system) } } }
-            putJsonArray("contents") { addJsonObject { put("role", "user"); putJsonArray("parts") { addJsonObject { put("text", user) } } } }
+            putJsonArray("contents") { addJsonObject { put("role", "user"); putJsonArray("parts") {
+                if (jpeg != null) addJsonObject { putJsonObject("inlineData") { put("mimeType", "image/jpeg"); put("data", java.util.Base64.getEncoder().encodeToString(jpeg)) } }
+                addJsonObject { put("text", user) }
+            } } }
             putJsonObject("generationConfig") {
                 put("responseMimeType", "application/json")
                 put("responseJsonSchema", schema)

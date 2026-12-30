@@ -25,8 +25,8 @@ class App : Application() {
         super.onCreate()
         getSystemService(NotificationManager::class.java).createNotificationChannels(listOf(
             NotificationChannel(CHANNEL_TTS, "Читання вголос", NotificationManager.IMPORTANCE_LOW),
-            NotificationChannel(CHANNEL_JOB, "Переклад книг", NotificationManager.IMPORTANCE_LOW),
-            NotificationChannel(CHANNEL_DONE, "Завершені переклади", NotificationManager.IMPORTANCE_DEFAULT),
+            NotificationChannel(CHANNEL_JOB, "Переклад і розпізнавання книг", NotificationManager.IMPORTANCE_LOW),
+            NotificationChannel(CHANNEL_DONE, "Завершені переклади й розпізнавання", NotificationManager.IMPORTANCE_DEFAULT),
         ))
     }
 
