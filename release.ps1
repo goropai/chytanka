@@ -1,4 +1,4 @@
-# Публікація версії: .\release.ps1 0.2.0 "Що нового"
+﻿# Публікація версії: .\release.ps1 0.2.0 "Що нового"
 # Збільшує versionCode, запускає тести, збирає підписаний APK і створює GitHub Release, звідки застосунок оновлюється.
 param([Parameter(Mandatory)][ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version, [string]$Notes = "")
 $ErrorActionPreference = 'Stop'
