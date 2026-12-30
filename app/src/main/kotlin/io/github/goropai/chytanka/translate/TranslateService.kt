@@ -68,28 +68,35 @@ class MlKitEngine(source: String, target: String) : PlainEngine, AutoCloseable {
 object Engines {
     const val KEY_FREE = "gemini_free"; const val KEY_PAID = "gemini_paid"; const val KEY_CLAUDE = "claude"
 
-    fun keyName(engine: String) = when (engine) { "claude" -> KEY_CLAUDE; "geminiPaid" -> KEY_PAID; else -> KEY_FREE }
+    fun keyName(engine: String) = when (engine) { "claude" -> KEY_CLAUDE; "geminiPaid", "geminiFlex" -> KEY_PAID; else -> KEY_FREE }
 
-    private fun create(engine: String, model: String, key: String): LlmEngine = when (engine) {
+    private fun create(engine: String, model: String, key: String, thinking: String? = null): LlmEngine = when (engine) {
         "claude" -> ClaudeEngine(key, model)
-        "geminiPaid" -> GeminiEngine(key, model, false)
+        "geminiPaid" -> GeminiEngine(key, model, false, thinking = level(model, thinking))
+        "geminiFlex" -> GeminiEngine(key, model, false, flex = true, thinking = level(model, thinking))
         else -> GeminiEngine(key, model, true)
     }
 
-    private fun modelOf(engine: String, s: Settings) = when (engine) { "claude" -> s.claudeModel; "geminiPaid" -> s.geminiPaidModel; else -> s.geminiFreeModel }
+    /** Старіші моделі відхиляють запит із рівнем роздумів, тому задаємо його лише тим, про які знаємо. */
+    private fun level(model: String, thinking: String?) = thinking?.takeIf { Models.geminiPaid.any { it.id == model } }
 
-    /** Рушій і модель одним рядком: «geminiFree/gemini-helium». */
-    fun spec(s: Settings, engine: String = s.engine) = "$engine/${modelOf(engine, s)}"
+    /** Орієнтовна вартість перекладу [chars] символів рушієм [spec]. */
+    fun estimate(s: Settings, spec: String, chars: Long, review: Boolean) = Models.estimateUsd(info(spec), chars, review, if (spec.startsWith("gemini")) s.geminiThinking else "medium")
 
-    fun forSpec(c: Context, spec: String): LlmEngine? { val (e, m) = spec.split('/', limit = 2); return c.app.prefs.key(keyName(e)).takeIf { it.isNotBlank() }?.let { create(e, m, it) } }
+    private fun modelOf(engine: String, s: Settings) = when (engine) { "claude" -> s.claudeModel; "geminiPaid", "geminiFlex" -> s.geminiPaidModel; else -> s.geminiFreeModel }
+
+    /** Рушій і модель одним рядком: «geminiFree/gemini-helium». «geminiFlex» - платний ключ за тарифом Flex. */
+    fun spec(s: Settings, engine: String = if (s.engine == "geminiPaid" && s.geminiFlex) "geminiFlex" else s.engine) = "$engine/${modelOf(engine, s)}"
+
+    fun forSpec(c: Context, spec: String): LlmEngine? { val (e, m) = spec.split('/', limit = 2); return c.app.prefs.key(keyName(e)).takeIf { it.isNotBlank() }?.let { create(e, m, it, c.app.prefs.now.geminiThinking) } }
 
     fun title(spec: String): String {
         val (e, m) = spec.split('/', limit = 2)
-        return info(spec).title.substringBefore(" - ").ifBlank { m } + when (e) { "geminiFree" -> " (безкоштовно)"; "geminiPaid" -> " (платний ключ)"; else -> "" }
+        return info(spec).title.substringBefore(" - ").ifBlank { m } + when (e) { "geminiFree" -> " (безкоштовно)"; "geminiPaid" -> " (платний ключ)"; "geminiFlex" -> " (платний ключ, Flex)"; else -> "" }
     }
 
     fun info(spec: String): ModelInfo {
-        val (e, m) = spec.split('/', limit = 2); val known = when (e) { "claude" -> Models.claude; "geminiPaid" -> Models.geminiPaid; else -> Models.geminiFree }
+        val (e, m) = spec.split('/', limit = 2); val known = when (e) { "claude" -> Models.claude; "geminiPaid" -> Models.geminiPaid; "geminiFlex" -> Models.geminiPaid.map { it.copy(inputPrice = it.inputPrice / 2, outputPrice = it.outputPrice / 2) }; else -> Models.geminiFree }
         return known.firstOrNull { it.id == m } ?: known[0].copy(id = m, title = m)
     }
 
@@ -98,7 +105,7 @@ object Engines {
         val s = c.app.prefs.now; fun has(e: String) = c.app.prefs.key(keyName(e)).isNotBlank()
         return buildList {
             if (has("geminiFree")) { add(spec(s, "geminiFree")); Models.geminiFree.forEach { add("geminiFree/${it.id}") } }
-            if (has("geminiPaid")) add(spec(s, "geminiPaid"))
+            if (has("geminiPaid")) { add(spec(s, "geminiFlex")); add(spec(s, "geminiPaid")) }
             if (has("claude")) add(spec(s, "claude"))
         }.distinct()
     }
@@ -109,11 +116,7 @@ object Engines {
         return listOf(s.engine, "geminiFree").distinct().mapNotNull { e -> p.key(keyName(e)).takeIf { it.isNotBlank() }?.let { create(e, modelOf(e, s), it) } }
     }
 
-    fun model(s: Settings): ModelInfo = when (s.engine) {
-        "claude" -> Models.claude.firstOrNull { it.id == s.claudeModel } ?: Models.claude[0].copy(id = s.claudeModel, title = s.claudeModel)
-        "geminiPaid" -> Models.geminiPaid.firstOrNull { it.id == s.geminiPaidModel } ?: Models.geminiPaid[0].copy(id = s.geminiPaidModel, title = s.geminiPaidModel)
-        else -> ModelInfo(s.geminiFreeModel, Models.geminiFree.firstOrNull { it.id == s.geminiFreeModel }?.title ?: s.geminiFreeModel, 0.0, 0.0)
-    }
+    fun model(s: Settings): ModelInfo = info(spec(s))
 }
 
 /** Черга перекладів у фоні. Кожна готова порція вже на диску, тож зупинка нічого не втрачає. */

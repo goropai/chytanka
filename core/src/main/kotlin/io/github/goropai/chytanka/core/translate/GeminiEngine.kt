@@ -21,7 +21,11 @@ class GeminiEngine(
     private val model: String,
     free: Boolean,
     private val baseUrl: String = "https://generativelanguage.googleapis.com",
-    private val http: OkHttpClient = client,
+    /** Тариф Flex: та сама модель за пів ціни, але відповідь може чекати в черзі кілька хвилин. */
+    private val flex: Boolean = false,
+    /** Рівень роздумів (minimal, low, medium, high); null - стандартний для моделі. Роздуми оплачуються як відповідь. */
+    private val thinking: String? = null,
+    private val http: OkHttpClient = if (flex) patient else client,
 ) : LlmEngine {
     override val id = "gemini:$model"
     // Безкоштовний тариф обмежує кількість запитів, тому порції більші, а запити послідовні.
@@ -36,7 +40,9 @@ class GeminiEngine(
                 put("responseMimeType", "application/json")
                 put("responseJsonSchema", schema)
                 put("maxOutputTokens", 60_000)
+                if (thinking != null) putJsonObject("thinkingConfig") { put("thinkingLevel", thinking.uppercase()) }
             }
+            if (flex) put("serviceTier", "flex")
         }
         val request = Request.Builder().url("$baseUrl/v1beta/models/$model:generateContent")
             .header("x-goog-api-key", apiKey).post(body.toString().toRequestBody(JSON_TYPE)).build()
@@ -68,6 +74,7 @@ class GeminiEngine(
             }
             code == 400 && "API_KEY_INVALID" in text || code == 401 || code == 402 || code == 403 -> EngineException.Unavailable("Gemini: $message")
             code == 404 -> EngineException.Unavailable("Gemini: модель $model недоступна")
+            code == 503 && flex -> EngineException.Busy("Gemini: тариф Flex зараз перевантажений")
             code >= 500 || code == 408 -> EngineException.Transient("Gemini: $message")
             else -> EngineException.BadOutput("Gemini: $message")
         }
@@ -84,6 +91,8 @@ class GeminiEngine(
         val client: OkHttpClient by lazy {
             OkHttpClient.Builder().connectTimeout(20, TimeUnit.SECONDS).readTimeout(10, TimeUnit.MINUTES).writeTimeout(60, TimeUnit.SECONDS).build()
         }
+
+        private val patient: OkHttpClient by lazy { client.newBuilder().readTimeout(20, TimeUnit.MINUTES).build() }
 
         /** Моделі, доступні цьому ключу. */
         suspend fun listModels(apiKey: String, baseUrl: String = "https://generativelanguage.googleapis.com"): List<ModelInfo> {

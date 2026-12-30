@@ -232,6 +232,8 @@ class TranslationJob(private val dir: File, private val options: TranslationOpti
                         }
                         // Коротка втрата мережі не має зупиняти багатогодинний переклад: чекаємо близько десяти хвилин.
                         is EngineException.Offline -> { if (attempt > 20) stop(x); onMessage("Немає зв'язку, повторюю"); delay((3_000L * attempt).coerceAtMost(45_000)) }
+                        // Разом близько двох годин, далі питаємо користувача.
+                        is EngineException.Busy -> { if (attempt > 28) stop(x); onMessage("Дешевий тариф зайнятий, повторюю"); delay((20_000L * attempt).coerceAtMost(300_000)) }
                         is EngineException.Transient -> { if (attempt > 7) stop(x); onMessage("Збій сервера, повторюю"); delay((3_000L shl attempt).coerceAtMost(60_000)) }
                     }
                 }
@@ -279,6 +281,7 @@ class TranslationJob(private val dir: File, private val options: TranslationOpti
         private suspend fun review(info: BookInfo, style: String?, batch: List<Pair<String, Segment>>, texts: MutableList<String?>) {
             val user = buildJsonObject {
                 put("glossary", glossary(batch.map { it.second.source }))
+                // Редактор повертає лише виправлене, решта чернетки лишається без змін.
                 putJsonArray("segments") { batch.forEachIndexed { i, u -> texts[i]?.let { t -> addJsonObject { put("id", i + 1); put("source", u.second.source); put("draft", t) } } } }
             }.toString()
             val r = try { llm { it.complete(Prompts.reviewSystem(info, options.target, style), user, Prompts.translationSchema) } } catch (_: EngineException.BadOutput) { return }

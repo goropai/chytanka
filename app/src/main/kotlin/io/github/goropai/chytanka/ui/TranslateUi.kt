@@ -47,10 +47,10 @@ fun TranslateBookDialog(b: Book, close: () -> Unit, settings: () -> Unit, starte
         val m = Engines.model(s)
         Choice(listOf("ai" to m.title.substringBefore(" - "), "off" to "Офлайн"), if (offline) "off" else "ai") { offline = it == "off" }
         if (offline) Text("Перекладає сам телефон: безкоштовно, але помітно грубіше. Пізніше такі фрагменти можна перекласти наново за допомогою ШІ.", style = MaterialTheme.typography.bodySmall)
-        else { Toggle("Редакторська вичитка", review, "Другий прохід звіряє переклад з оригіналом: краща якість, приблизно вдвічі дорожче й довше") { review = it }
+        else { Toggle("Редакторська вичитка", review, "Другий прохід звіряє переклад з оригіналом: краща якість, але дорожче й довше") { review = it }
             if (!hasKey) Text("Для цього рушія ще не додано ключ API.", color = MaterialTheme.colorScheme.error) }
         when { error != null -> Text(error!!, color = MaterialTheme.colorScheme.error); chars == null -> Row(verticalAlignment = Alignment.CenterVertically) { CircularProgressIndicator(Modifier.size(20.dp)); Text("  Аналізую книгу") }
-            else -> Text("Обсяг: ${"%,d".format(chars)} символів." + when { offline -> ""; s.engine == "geminiFree" -> " Безкоштовний тариф має денні ліміти: велика книга може перекладатися кілька днів. Коли квота скінчиться, застосунок запитає, чи чекати, чи перейти на інший рушій. Google може використовувати надіслані тексти для вдосконалення своїх продуктів."; m.outputPrice > 0 -> " Орієнтовна вартість: $%.2f. Точна сума залежить від книги.".format(Models.estimateUsd(m, chars!!, review)); else -> "" }, Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodySmall) }
+            else -> Text("Обсяг: ${"%,d".format(chars)} символів." + when { offline -> ""; s.engine == "geminiFree" -> " Безкоштовний тариф має денні ліміти: велика книга може перекладатися кілька днів. Коли квота скінчиться, застосунок запитає, чи чекати, чи перейти на інший рушій. Google може використовувати надіслані тексти для вдосконалення своїх продуктів."; m.outputPrice > 0 -> " Орієнтовна вартість: $%.2f. Точна сума залежить від книги.".format(Engines.estimate(s, Engines.spec(s), chars!!, review)); else -> "" }, Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodySmall) }
     } }, confirmButton = { if (!offline && !hasKey) TextButton(settings) { Text("Додати ключ") } else TextButton({ app.prefs.update { it.copy(target = target, review = review) }; scope.launch { TranslateService.enqueue(context, b, source, target, review && !offline, offline); close(); started() } }, enabled = chars != null && source != target) { Text("Почати") } }, dismissButton = { TextButton(close) { Text("Скасувати") } })
 }
 
@@ -117,7 +117,7 @@ private fun ContinueDialog(j: Translation, close: () -> Unit, settings: () -> Un
         if (!improve) j.message?.let { Text(it, Modifier.padding(bottom = 6.dp)) }
         if (quota != null) option("wait", "Почекати на квоту", "Продовжить ${moment(quota)} і далі чекатиме щодня, доки книга не буде готова")
         options.forEach { spec -> val m = Engines.info(spec)
-            option(spec, Engines.title(spec), when { m.outputPrice > 0 -> chars?.let { "Решта книги: приблизно $%.2f".format(Models.estimateUsd(m, (it * left).toLong(), j.review)) } ?: "Платно"; quota != null && spec.startsWith("geminiFree/") -> "Окрема денна квота, якість може відрізнятися"; else -> null }) }
+            option(spec, Engines.title(spec), when { m.outputPrice > 0 -> chars?.let { "Решта книги: приблизно $%.2f".format(Engines.estimate(app.prefs.now, spec, (it * left).toLong(), j.review)) } ?: "Платно"; quota != null && spec.startsWith("geminiFree/") -> "Окрема денна квота, якість може відрізнятися"; else -> null }) }
         if (!improve) option("off", "Офлайн, на телефоні", "Безкоштовно й одразу, але помітно грубіше")
         TextButton(settings) { Text("Ключі та моделі") }
     } }, confirmButton = { TextButton({
@@ -152,6 +152,11 @@ fun SettingsScreen(back: () -> Unit) {
                 val models = when (s.engine) { "claude" -> Models.claude; "geminiPaid" -> Models.geminiPaid + found; else -> Models.geminiFree + found }.distinctBy { it.id }
                 val current = when (s.engine) { "claude" -> s.claudeModel; "geminiPaid" -> s.geminiPaidModel; else -> s.geminiFreeModel }
                 models.forEach { m -> Row(Modifier.fillMaxWidth().clickable { app.prefs.update { when (it.engine) { "claude" -> it.copy(claudeModel = m.id); "geminiPaid" -> it.copy(geminiPaidModel = m.id); else -> it.copy(geminiFreeModel = m.id) } } }, verticalAlignment = Alignment.CenterVertically) { RadioButton(m.id == current, null, Modifier.padding(8.dp)); Text(m.title) } }
+            }
+            if (s.engine == "geminiPaid") Toggle("Тариф Flex: удвічі дешевше", s.geminiFlex, "Та сама модель, але відповіді повільніші, а коли сервери зайняті, переклад чекає. Діє для нових перекладів книг.") { v -> app.prefs.update { it.copy(geminiFlex = v) } }
+            if (s.engine == "geminiPaid") {
+                Text("Рівень роздумів", Modifier.padding(top = 6.dp)); Choice(listOf("low" to "Низький", "medium" to "Середній", "high" to "Високий"), s.geminiThinking) { v -> app.prefs.update { it.copy(geminiThinking = v) } }
+                Text("Що вищий рівень, то природніший текст і вища ціна: середній приблизно вдвічі дорожчий за низький, високий - утричі. Роздуми оплачуються як відповідь.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             Text("Ключі зберігаються на телефоні в зашифрованому вигляді й надсилаються лише обраному сервісу. На безкоштовному тарифі Google може використовувати надіслані тексти для вдосконалення своїх продуктів.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Toggle("Телефон перекладає те, від чого відмовився ШІ", s.offlineFallback, "Стосується лише окремих фрагментів, які модель відмовилася перекладати. Без цього вони лишаться мовою оригіналу. Коли скінчиться квота або зникне зв'язок, застосунок запитає, як продовжити.") { v -> app.prefs.update { it.copy(offlineFallback = v) } }

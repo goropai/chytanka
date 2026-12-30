@@ -9,6 +9,8 @@ sealed class EngineException(message: String, cause: Throwable? = null) : IOExce
     /** Ключ недійсний, скінчилися кошти або денна квота. [resetAt] - коли квота відновиться, якщо це відомо. */
     class Unavailable(message: String, val resetAt: Long? = null) : EngineException(message)
     class Offline(message: String, cause: Throwable? = null) : EngineException(message, cause)
+    /** Дешевий тариф зараз перевантажений: чекаємо довго, бо перехід на повну ціну вирішує користувач. */
+    class Busy(message: String) : EngineException(message)
     class Transient(message: String, cause: Throwable? = null) : EngineException(message, cause)
     /** Модель відмовилася або повернула непридатну відповідь: допомагає менша порція. */
     class BadOutput(message: String) : EngineException(message)
@@ -53,11 +55,14 @@ object Models {
         ModelInfo("gemini-3.5-flash-lite", "Gemini 3.5 Flash-Lite", 0.3, 2.5),
     )
 
-    /** Груба оцінка: ~4 символи англійською на токен, український текст займає приблизно вдвічі більше токенів. */
-    fun estimateUsd(m: ModelInfo, chars: Long, review: Boolean): Double {
-        val source = chars / 4.0
-        val once = source * 1.5 * m.inputPrice + source * 2.4 * m.outputPrice
-        val second = source * 3.8 * m.inputPrice + source * 2.4 * m.outputPrice
-        return (once + if (review) second else 0.0) / 1_000_000
+    /**
+     * Оцінка за вимірюванням 30.12.2026: розділ технічної книги англійською (35 тис. символів), Gemini Helium, переклад українською.
+     * Числа - токени на кожні 4 символи оригіналу; відповідь рахується разом із роздумами. Для інших моделей оцінка приблизна.
+     */
+    fun estimateUsd(m: ModelInfo, chars: Long, review: Boolean, thinking: String = "medium"): Double {
+        val (draft, edit) = when (thinking) { "low" -> 1.73 to 0.67; "high" -> 5.28 to 7.42; else -> 4.19 to 4.01 }
+        val once = 1.62 * m.inputPrice + draft * m.outputPrice
+        val second = if (review) 2.59 * m.inputPrice + edit * m.outputPrice else 0.0
+        return chars / 4.0 * (once + second) / 1_000_000
     }
 }

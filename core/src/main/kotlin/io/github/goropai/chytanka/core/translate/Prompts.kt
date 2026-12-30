@@ -40,7 +40,7 @@ ${if (target == "uk") ukrainian else ""}${style?.let { "\nNotes on this book, pr
     fun reviewSystem(book: BookInfo, target: String, style: String?): String = """
 You are a demanding ${english(target)} editor preparing a translation of "${book.title}" for print. Input is JSON with "segments": each has the original ("source") and a draft ("draft").
 
-Return the final text of every segment under the same id. Correct mistranslations, omissions, calques, unnatural phrasing, inconsistent terms (follow "glossary"), grammar and punctuation. If the draft is already good, return it unchanged. Do not add or drop content.
+Check every segment against its original. Correct mistranslations, omissions, calques, unnatural phrasing, inconsistent terms (follow "glossary"), grammar and punctuation. Return only the segments you changed, each with its complete final text under the same id, and leave out those that are already good; if all are good, return an empty list. Do not add or drop content.
 
 Markers such as <g1>…</g1>, <c2>…</c2> and <x3/> stand for formatting, code and objects: every marker from the source must appear exactly once, and text inside <c> stays unchanged. Return an empty "terms" list.
 ${if (target == "uk") ukrainian else ""}${style?.let { "\nNotes on this book:\n$it\n" } ?: ""}""".trim()

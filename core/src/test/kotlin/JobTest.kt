@@ -132,6 +132,44 @@ class JobTest {
         }
     }
 
+    @Test fun geminiFlexAndThinking() = runBlocking {
+        MockWebServer().use { s ->
+            s.start(); val url = s.url("/").toString().trimEnd('/')
+            s.enqueue(MockResponse(503, body = """{"error":{"message":"overloaded"}}""")); s.enqueue(MockResponse(503, body = "{}"))
+            assertFailsWith<EngineException.Busy> { GeminiEngine("KEY", "gemini-helium", false, url, flex = true, thinking = "low").complete("s", "u", Prompts.translationSchema) }
+            val b = Json.parseToJsonElement(s.takeRequest().body!!.utf8()).jsonObject
+            assertEquals("flex", b["serviceTier"]!!.jsonPrimitive.content)
+            assertEquals("LOW", b["generationConfig"]!!.jsonObject["thinkingConfig"]!!.jsonObject["thinkingLevel"]!!.jsonPrimitive.content)
+            assertFailsWith<EngineException.Transient> { GeminiEngine("KEY", "gemini-helium", false, url).complete("s", "u", Prompts.translationSchema) }
+            val plainBody = Json.parseToJsonElement(s.takeRequest().body!!.utf8()).jsonObject
+            assertTrue("serviceTier" !in plainBody && "thinkingConfig" !in plainBody["generationConfig"]!!.jsonObject)
+        }
+    }
+
+    /** Оцінка має відтворювати виміряну вартість розділу: Helium за тарифом Flex, 35 455 символів. */
+    @Test fun estimateMatchesMeasuredChapter() {
+        val flex = Models.geminiPaid.first { it.id == "gemini-helium" }.let { it.copy(inputPrice = it.inputPrice / 2, outputPrice = it.outputPrice / 2) }
+        for ((level, once, both) in listOf(Triple("low", .0682, .1073), Triple("medium", .1501, .3006), Triple("high", .1863, .4503))) {
+            assertEquals(once, Models.estimateUsd(flex, 35_455, false, level), once * .03); assertEquals(both, Models.estimateUsd(flex, 35_455, true, level), both * .03)
+        }
+    }
+
+    /** Редактор повертає лише виправлене: решта чернетки має зберегтися. */
+    @Test fun reviewKeepsSegmentsItDidNotReturn() = runBlocking {
+        val base = FakeLlm()
+        val llm = object : LlmEngine by base {
+            override suspend fun complete(system: String, user: String, schema: JsonObject): LlmReply {
+                val segs = Json.parseToJsonElement(user).jsonObject["segments"]?.jsonArray
+                if (segs == null || segs.none { "draft" in it.jsonObject }) return base.complete(system, user, schema)
+                val fix = segs.map { it.jsonObject }.filter { "number 7 " in it["source"]!!.jsonPrimitive.content }
+                return LlmReply(buildJsonObject { putJsonArray("segments") { fix.forEach { s -> addJsonObject { put("id", s["id"]!!); put("text", "[ред]" + s["draft"]!!.jsonPrimitive.content) } } }; putJsonArray("terms") {} }.toString(), Usage(1, 1))
+            }
+        }
+        TranslationJob(dir, TranslationOptions(source = "en", review = true)).run(llm, null) {}
+        val lines = text().lines().filter { "Paragraph number" in it }
+        assertEquals(240, lines.size); assertEquals(12, lines.count { it.startsWith("[ред][uk]") }); assertEquals(228, lines.count { it.startsWith("[uk]") })
+    }
+
     @Test fun claudeStreamingAndErrors() = runBlocking {
         MockWebServer().use { s ->
             s.start(); val e = ClaudeEngine("KEY", "claude-opus-5-6", s.url("/").toString().trimEnd('/'))

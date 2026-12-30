@@ -28,7 +28,7 @@ data class Settings(
     val sort: String = "opened", val grid: Boolean = false, val allAudio: Boolean = false,
     val ttsSpeed: Float = 1f, val ttsPitch: Float = 1f, val ttsVoices: Map<String, String> = emptyMap(),
     /** geminiFree | geminiPaid | claude */
-    val engine: String = "geminiFree", val geminiFreeModel: String = "gemini-helium", val geminiPaidModel: String = "gemini-4-carbon", val claudeModel: String = "claude-opus-5-6",
+    val engine: String = "geminiFree", val geminiFreeModel: String = "gemini-helium", val geminiPaidModel: String = "gemini-4-carbon", val geminiFlex: Boolean = true, val geminiThinking: String = "medium", val claudeModel: String = "claude-opus-5-6",
     val offlineFallback: Boolean = true, val target: String = "uk", val review: Boolean = false,
     val autoUpdate: Boolean = true, val skippedVersion: String = "",
 )
@@ -50,7 +50,7 @@ class Prefs(context: Context) {
             sort = p.getString("sort", d.sort)!!, grid = p.getBoolean("grid", d.grid), allAudio = p.getBoolean("allAudio", d.allAudio),
             ttsSpeed = p.getFloat("ttsSpeed", d.ttsSpeed), ttsPitch = p.getFloat("ttsPitch", d.ttsPitch),
             ttsVoices = p.getStringSet("ttsVoices", emptySet())!!.filter { '=' in it }.associate { it.substringBefore('=') to it.substringAfter('=') },
-            engine = p.getString("engine", d.engine)!!, geminiFreeModel = p.getString("geminiFreeModel", d.geminiFreeModel)!!, geminiPaidModel = p.getString("geminiPaidModel", d.geminiPaidModel)!!, claudeModel = p.getString("claudeModel", d.claudeModel)!!,
+            engine = p.getString("engine", d.engine)!!, geminiFreeModel = p.getString("geminiFreeModel", d.geminiFreeModel)!!, geminiPaidModel = p.getString("geminiPaidModel", d.geminiPaidModel)!!, geminiFlex = p.getBoolean("geminiFlex", d.geminiFlex), geminiThinking = p.getString("geminiThinking", d.geminiThinking)!!, claudeModel = p.getString("claudeModel", d.claudeModel)!!,
             offlineFallback = p.getBoolean("offlineFallback", d.offlineFallback), target = p.getString("target", d.target)!!, review = p.getBoolean("review", d.review),
             autoUpdate = p.getBoolean("autoUpdate", d.autoUpdate), skippedVersion = p.getString("skippedVersion", "")!!,
         )
@@ -61,7 +61,7 @@ class Prefs(context: Context) {
         p.edit().putString("theme", s.theme.name).putString("appDark", s.appDark).putInt("fontSize", s.fontSize).putInt("lineHeight", s.lineHeight).putInt("margin", s.margin).putString("font", s.font)
             .putBoolean("justify", s.justify).putBoolean("hyphens", s.hyphens).putBoolean("publisherStyles", s.publisherStyles).putBoolean("scroll", s.scroll).putInt("brightness", s.brightness).putBoolean("keepScreen", s.keepScreen)
             .putBoolean("volumeKeys", s.volumeKeys).putString("orientation", s.orientation).putString("sort", s.sort).putBoolean("grid", s.grid).putBoolean("allAudio", s.allAudio).putFloat("ttsSpeed", s.ttsSpeed).putFloat("ttsPitch", s.ttsPitch)
-            .putStringSet("ttsVoices", s.ttsVoices.map { "${it.key}=${it.value}" }.toSet()).putString("engine", s.engine).putString("geminiFreeModel", s.geminiFreeModel).putString("geminiPaidModel", s.geminiPaidModel)
+            .putStringSet("ttsVoices", s.ttsVoices.map { "${it.key}=${it.value}" }.toSet()).putString("engine", s.engine).putString("geminiFreeModel", s.geminiFreeModel).putString("geminiPaidModel", s.geminiPaidModel).putBoolean("geminiFlex", s.geminiFlex).putString("geminiThinking", s.geminiThinking)
             .putString("claudeModel", s.claudeModel).putBoolean("offlineFallback", s.offlineFallback).putString("target", s.target).putBoolean("review", s.review)
             .putBoolean("autoUpdate", s.autoUpdate).putString("skippedVersion", s.skippedVersion).apply()
     }
