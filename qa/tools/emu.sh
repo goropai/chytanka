@@ -30,12 +30,12 @@ emu_install(){
 emu_start(){ local e; e=$(_emu); [ -n "$e" ] && [ -f "$ANDROID_AVD_HOME/$AVD.ini" ] || { emu_check; return 1; }
   ANDROID_SERIAL=$("$A" devices | grep -oE '^emulator-[0-9]+' | head -1)
   if [ -z "$ANDROID_SERIAL" ]; then
-    (cd "$(dirname "$e")" && MSYS_NO_PATHCONV=1 nohup "$e" -avd $AVD -no-snapshot -no-boot-anim -no-audio -gpu auto > "$OUT/emulator.log" 2>&1 &) ; echo "емулятор запускається, повторіть emu_start за хвилину"
+    (command -v cygpath >/dev/null && e=$(cygpath -m "$e"); export ANDROID_SDK_ROOT=$(cygpath -m "$SDK" 2>/dev/null || echo "$SDK"); nohup "$e" -avd $AVD -no-snapshot -no-boot-anim -no-audio -gpu auto > "$OUT/emulator.log" 2>&1 &) ; echo "емулятор запускається, повторіть emu_start за хвилину"
     for _ in $(seq 1 20); do sleep 4; ANDROID_SERIAL=$("$A" devices | grep -oE '^emulator-[0-9]+' | head -1); [ -n "$ANDROID_SERIAL" ] && break; done
     [ -n "$ANDROID_SERIAL" ] || { tail -3 "$OUT/emulator.log"; return 1; }; fi
   export ANDROID_SERIAL; for _ in $(seq 1 12); do [ "$("$A" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ] && break; sleep 2; done
   [ "$("$A" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ] || { echo "ще завантажується"; return 1; }
-  echo "готово: export ANDROID_SERIAL=$ANDROID_SERIAL"; "$A" shell 'input keyevent 82; settings put global window_animation_scale 0; settings put global transition_animation_scale 0'; }
+  echo "готово: export ANDROID_SERIAL=$ANDROID_SERIAL"; "$A" shell 'input keyevent 82; settings put global window_animation_scale 0; settings put global transition_animation_scale 0; settings put secure immersive_mode_confirmations confirmed'; }
 
 # Збірка на емулятор: emu_app [шлях до apk]
 emu_app(){ is_emu || { echo "СТОП: це не емулятор"; return 1; }; local k=${1:-$(dirname "$QA")/app/build/outputs/apk/release/app-release.apk}; [ -f "$k" ] || { echo "Немає $k: спершу зібрати застосунок"; return 1; }

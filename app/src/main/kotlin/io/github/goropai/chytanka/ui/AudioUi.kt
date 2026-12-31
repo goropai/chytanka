@@ -65,7 +65,9 @@ fun PlayerScreen(id: Long, back: () -> Unit) {
     Scaffold(topBar = { TopAppBar({ Text(book?.title.orEmpty(), maxLines = 1, overflow = TextOverflow.Ellipsis) }, navigationIcon = { IconButton(back) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Назад") } }, actions = { IconButton({ list = true }) { Icon(Icons.AutoMirrored.Filled.QueueMusic, "Доріжки") } }) }) { pad ->
         val a = book ?: return@Scaffold
         Column(Modifier.padding(pad).fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp, 8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-            Art(a, Modifier.fillMaxWidth(.8f).aspectRatio(1f)); Spacer(Modifier.height(16.dp))
+            // На низькому екрані (альбомна орієнтація) велика обкладинка виштовхнула б кнопки за край.
+            val screen = androidx.compose.ui.platform.LocalConfiguration.current
+            Art(a, Modifier.size(if (screen.screenHeightDp < 480) 56.dp else minOf(screen.screenWidthDp * .8f, screen.screenHeightDp * .45f).dp)); Spacer(Modifier.height(16.dp))
             Text(tracks.getOrNull(track)?.nameWithoutExtension.orEmpty(), textAlign = TextAlign.Center, maxLines = 2, style = MaterialTheme.typography.titleMedium); Text("${a.author}${if (a.author.isBlank()) "" else " · "}доріжка ${track + 1} з ${a.tracks}", style = MaterialTheme.typography.bodySmall)
             Slider(drag ?: if (length > 0) (pos.toFloat() / length).coerceIn(0f, 1f) else 0f, { drag = it }, onValueChangeFinished = { drag?.let { c?.seekTo((it * length).toLong()) }; drag = null })
             Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween) { Text(time(drag?.let { (it * length).toLong() } ?: pos)); Text("-" + time((length - pos).coerceAtLeast(0))) }

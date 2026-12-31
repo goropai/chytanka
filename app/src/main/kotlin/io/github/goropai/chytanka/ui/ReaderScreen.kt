@@ -102,7 +102,7 @@ class ReaderState(private val context: Context, val bookId: Long, val file: File
     /** [exact] - відкрити саме цей розділ, навіть якщо під час гортання його пропускаємо: знахідка пошуку, закладка. */
     fun open(to: Int, start: String = "{}", exact: Boolean = false) {
         val index = if (exact && to in book.spine.indices) to else book.shown(to, if (to < chapter) -1 else 1); if (index < 0) return
-        ready = false; chapter = index; job?.cancel()
+        ready = false; counted = false; chapter = index; job?.cancel()
         job = scope.launch {
             try {
                 val ch = withContext(Dispatchers.IO) { book.chapter(index) }
@@ -125,7 +125,9 @@ class ReaderState(private val context: Context, val bookId: Long, val file: File
     var share: Float? = null
     fun begin() { val f = share; share = null; if (f != null) openFraction(f) else open(chapter, """{"block":$block,"offset":$offset}""") }
     fun paintQuotes() { if (ready) web.js("R.quotes([${quotes.filter { it.chapter == chapter }.joinToString(",") { """{"id":"${it.id}","sb":${it.startBlock},"so":${it.startOffset},"eb":${it.endBlock},"eo":${it.endOffset},"color":${it.color}}""" }}])") }
-    fun save() { if (bookId > 0 && ready && chapter !in book.hidden) { val p = progress; val c = chapter; val b = block; val o = offset; context.app.scope.launch { context.app.dao.position(bookId, c, b, o, p, System.currentTimeMillis()) } } }
+    /** Сторінки цього розділу вже пораховано; доти номер і частка прочитаного - лише заготовка. */
+    private var counted by mutableStateOf(false); val numbered get() = counted || measured.isNotEmpty()
+    fun save() { if (bookId > 0 && ready && counted && chapter !in book.hidden) { val p = progress; val c = chapter; val b = block; val o = offset; context.app.scope.launch { context.app.dao.position(bookId, c, b, o, p, System.currentTimeMillis()) } } }
 
     override fun onReady() { ready = true; paintQuotes(); found?.takeIf { it.chapter == chapter }?.let { web.js("R.found(${it.block},${it.start},${it.end})") }; found = null; if (auto) pushAuto(true); TtsService.state.value?.let { follow(it) } }
     /** Змінюється, коли сторінку треба створити заново після падіння рушія. */
@@ -136,7 +138,7 @@ class ReaderState(private val context: Context, val bookId: Long, val file: File
         crashed = now
     }
     override fun onPage(page: Int, pages: Int, block: Int, offset: Int, text: String) { count(pages.coerceAtLeast(1)); this.page = page; this.block = block; this.offset = offset; this.text = text; save() }
-    private fun count(n: Int) {
+    private fun count(n: Int) { counted = true
         val l = look().let { listOf(it.fontSize, it.lineHeight, it.margin, it.font, it.justify, it.hyphens, it.scroll, it.publisherStyles, web.width) }
         if (l != layout) { measured.clear(); layout = l }
         pages = n; measured[chapter] = n
@@ -238,7 +240,7 @@ private fun Reader(s: ReaderState, onClose: () -> Unit, onTranslate: (Long) -> U
         }
         Row(Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(bg).padding(horizontal = 16.dp, vertical = 4.dp)) {
             Text(s.chapterTitle.orEmpty(), Modifier.weight(1f), color = fg.copy(alpha = .55f), fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text("${s.bookPage} / ${s.bookPages} · ${(s.progress * 100).toInt()}%", color = fg.copy(alpha = .55f), fontSize = 11.sp)
+            if (s.numbered) Text("${s.bookPage} / ${s.bookPages} · ${(s.progress * 100).toInt()}%", color = fg.copy(alpha = .55f), fontSize = 11.sp)
         }
         if (marked) Icon(Icons.Default.Bookmark, "Закладка", Modifier.align(Alignment.TopEnd).padding(end = 12.dp), tint = Color(0xFFE53935))
         s.error?.let { Text(it, Modifier.align(Alignment.Center).padding(32.dp), color = fg) }
@@ -311,7 +313,11 @@ private fun Reader(s: ReaderState, onClose: () -> Unit, onTranslate: (Long) -> U
 private fun ReaderState.openAtCurrent() = open(chapter, """{"block":$block,"offset":$offset}""")
 
 @Composable
-fun BarButton(icon: androidx.compose.ui.graphics.vector.ImageVector, text: String, onClick: () -> Unit) = Column(Modifier.clip(MaterialTheme.shapes.medium).clickable(onClick = onClick).padding(10.dp, 6.dp), horizontalAlignment = Alignment.CenterHorizontally) { Icon(icon, null); Text(text, fontSize = 11.sp) }
+fun BarButton(icon: androidx.compose.ui.graphics.vector.ImageVector, text: String, onClick: () -> Unit) = Column(Modifier.clip(MaterialTheme.shapes.medium).clickable(onClick = onClick).padding(4.dp, 6.dp).widthIn(min = 40.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+    // Шість кнопок мають уміститися й на вузькому екрані з великим системним шрифтом.
+    val scale = androidx.compose.ui.platform.LocalDensity.current.fontScale
+    Icon(icon, null); Text(text, fontSize = (11 * minOf(1f, 1.15f / scale)).sp, maxLines = 1, softWrap = false)
+}
 
 @Composable
 private fun SpeechBar(s: ReaderState, sp: io.github.goropai.chytanka.tts.Speech, onSettings: () -> Unit) {
@@ -351,7 +357,10 @@ private fun SelectionBar(s: ReaderState, sel: Selection, canQuote: Boolean, onTr
 private fun TocSheet(s: ReaderState, marks: List<Bookmark>, close: () -> Unit) {
     var tab by remember { mutableIntStateOf(0) }; val scope = rememberCoroutineScope(); val app = LocalContext.current.app
     Column(Modifier.fillMaxHeight(.9f)) {
-        TabRow(tab) { Tab(tab == 0, { tab = 0 }, text = { Text("Зміст") }); Tab(tab == 1, { tab = 1 }, text = { Text("Закладки (${marks.size})", maxLines = 1) }); Tab(tab == 2, { tab = 2 }, text = { Text("Про книгу", maxLines = 1) }) }
+        val screen = androidx.compose.ui.platform.LocalConfiguration.current
+        // Коли три вкладки не вміщаються (вузький екран чи великий шрифт), рядок прокручується, а не обрізає написи.
+        val row: @Composable (@Composable () -> Unit) -> Unit = { c -> if (screen.screenWidthDp / screen.fontScale < 350) ScrollableTabRow(tab, edgePadding = 0.dp, tabs = c) else TabRow(tab, tabs = c) }
+        row { Tab(tab == 0, { tab = 0 }, text = { Text("Зміст") }); Tab(tab == 1, { tab = 1 }, text = { Text("Закладки (${marks.size})", maxLines = 1) }); Tab(tab == 2, { tab = 2 }, text = { Text("Про книгу", maxLines = 1) }) }
         if (tab == 0) {
             // Подяки, відомості про автора тощо - у вкладці «Про книгу».
             val toc = remember { s.book.toc.filter { it.spineIndex !in s.book.hidden } }; val now = toc.indexOf(s.tocAt(s.chapter))
