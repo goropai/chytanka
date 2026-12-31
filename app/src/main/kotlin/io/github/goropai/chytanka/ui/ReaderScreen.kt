@@ -121,6 +121,9 @@ class ReaderState(private val context: Context, val bookId: Long, val file: File
         var left = f * total
         for (i in sizes.indices) { if (sizes[i] == 0L) continue; if (left <= sizes[i] || i == sizes.indexOfLast { it > 0 }) { val x = (left / sizes[i]).coerceIn(0f, 1f); if (i == chapter && ready) web.js("R.page(${((pages - 1) * x).toInt()})") else open(i, """{"fraction":$x}"""); return }; left -= sizes[i] }
     }
+    /** Після перемикання формату: частка книги, з якої почати. */
+    var share: Float? = null
+    fun begin() { val f = share; share = null; if (f != null) openFraction(f) else open(chapter, """{"block":$block,"offset":$offset}""") }
     fun paintQuotes() { if (ready) web.js("R.quotes([${quotes.filter { it.chapter == chapter }.joinToString(",") { """{"id":"${it.id}","sb":${it.startBlock},"so":${it.startOffset},"eb":${it.endBlock},"eo":${it.endOffset},"color":${it.color}}""" }}])") }
     fun save() { if (bookId > 0 && ready && chapter !in book.hidden) { val p = progress; val c = chapter; val b = block; val o = offset; context.app.scope.launch { context.app.dao.position(bookId, c, b, o, p, System.currentTimeMillis()) } } }
 
@@ -155,7 +158,7 @@ class ReaderState(private val context: Context, val bookId: Long, val file: File
 }
 
 @Composable
-fun ReaderScreen(bookId: Long, previewId: Long, onClose: () -> Unit, onTranslate: (Long) -> Unit, onPdfPages: (() -> Unit)?, onRecognize: () -> Unit = {}) {
+fun ReaderScreen(bookId: Long, previewId: Long, onClose: () -> Unit, onTranslate: (Long) -> Unit, onPdfPages: (() -> Unit)?, others: List<Book> = emptyList(), onFormat: (Book) -> Unit = {}, onRecognize: () -> Unit = {}) {
     val context = LocalContext.current; val scope = rememberCoroutineScope(); var scan by remember { mutableStateOf(false) }
     var state by remember { mutableStateOf<ReaderState?>(null) }; var error by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(bookId, previewId) {
@@ -164,23 +167,24 @@ fun ReaderScreen(bookId: Long, previewId: Long, onClose: () -> Unit, onTranslate
             val file = if (previewId > 0) File(context.app.jobDir(previewId), "result.epub") else context.app.library.epub(b ?: error("Книгу не знайдено"))
             val epub = withContext(Dispatchers.IO) { EpubBook(file).also { it.showAll = context.app.prefs.now.servicePages; it.toc; it.hidden; it.aboutPages } }
             if (b != null) b = context.app.dao.get(bookId) // нове перетворення могло перенести місце читання
-            state = ReaderState(context.applicationContext, bookId, file, epub, scope, b)
+            state = ReaderState(context.applicationContext, bookId, file, epub, scope, b).also { it.share = context.app.library.shares.remove(bookId) }
             if (b != null) context.app.dao.opened(b.id, System.currentTimeMillis())
         } catch (e: CancellationException) { throw e } catch (e: NoTextLayer) { scan = true; error = "Ця книга складається зі знімків сторінок. Щоб читати її як текст, слухати чи перекладати, спершу розпізнайте текст." } catch (e: Exception) { error = e.message ?: "Не вдалося відкрити книгу" }
     }
     DisposableEffect(Unit) { onDispose { state?.save(); state?.book?.close() } }
     val s = state
-    if (s != null) Reader(s, onClose, onTranslate, onPdfPages) else Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background), Alignment.Center) {
+    if (s != null) Reader(s, onClose, onTranslate, onPdfPages, others, onFormat) else Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background), Alignment.Center) {
         BackHandler(onBack = onClose)
         if (error != null) Column(Modifier.padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             Text(error!!); Spacer(Modifier.height(16.dp))
             if (scan) Button(onRecognize) { Text("Розпізнати текст") }
             if (onPdfPages != null) Button(onPdfPages) { Text("Відкрити сторінки PDF") }
+            others.forEach { o -> Button({ onFormat(o) }) { Text("Відкрити ${o.kind}") } }
             TextButton(onClose) { Text("Назад") }
         } else Column(horizontalAlignment = Alignment.CenterHorizontally) {
             // Індикатор читає значення пізніше за композицію, тож потрібна незмінна копія.
             val p = context.app.library.converting.collectAsStateWithLifecycle().value
-            if (p != null) { CircularProgressIndicator({ p }); Spacer(Modifier.height(12.dp)); Text("Перетворюю на текст: ${(p * 100).toInt()}%") } else CircularProgressIndicator()
+            if (p != null) { CircularProgressIndicator({ p }); Spacer(Modifier.height(12.dp)); Text("Готую книгу: ${(p * 100).toInt()}%") } else CircularProgressIndicator()
         }
     }
 }
@@ -205,7 +209,7 @@ fun ReaderWindow(menu: Boolean, settings: Settings) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun Reader(s: ReaderState, onClose: () -> Unit, onTranslate: (Long) -> Unit, onPdfPages: (() -> Unit)?) {
+private fun Reader(s: ReaderState, onClose: () -> Unit, onTranslate: (Long) -> Unit, onPdfPages: (() -> Unit)?, others: List<Book>, onFormat: (Book) -> Unit) {
     val context = LocalContext.current; val app = context.app; val scope = rememberCoroutineScope()
     val settings by app.prefs.flow.collectAsStateWithLifecycle()
     val speech by TtsService.state.collectAsStateWithLifecycle()
@@ -228,7 +232,7 @@ private fun Reader(s: ReaderState, onClose: () -> Unit, onTranslate: (Long) -> U
     Box(Modifier.fillMaxSize().background(bg)) {
         val style = remember(settings, s.auto) { listOf(settings.theme, settings.fontSize, settings.lineHeight, settings.margin, settings.font, settings.justify, settings.hyphens, settings.scroll || s.auto) }
         var applied by remember { mutableStateOf(style) }; var publisher by remember { mutableStateOf(settings.publisherStyles) }
-        key(s.generation) { AndroidView({ c -> ReaderWeb(c, s).also { s.web = it; it.book = s.book; s.open(s.chapter, """{"block":${s.block},"offset":${s.offset}}""") } }, Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.displayCutout).padding(bottom = if (mine != null) 48.dp else 0.dp), onRelease = { it.destroy() }) }
+        key(s.generation) { AndroidView({ c -> ReaderWeb(c, s).also { s.web = it; it.book = s.book; s.begin() } }, Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.displayCutout).padding(bottom = if (mine != null) 48.dp else 0.dp), onRelease = { it.destroy() }) }
         LaunchedEffect(style, settings.publisherStyles) {
             if (settings.publisherStyles != publisher) { publisher = settings.publisherStyles; applied = style; s.openAtCurrent() } else if (style != applied) { applied = style; s.web.restyle(s.look()) }
         }
@@ -251,6 +255,10 @@ private fun Reader(s: ReaderState, onClose: () -> Unit, onTranslate: (Long) -> U
                         IconButton({ onTranslate(s.bookId) }) { Icon(Icons.Default.Translate, "Перекласти книгу") }
                     }
                     if (onPdfPages != null) IconButton(onPdfPages) { Icon(Icons.Default.PictureAsPdf, "Сторінки PDF") }
+                    if (others.size == 1) TextButton({ onFormat(others[0]) }) { Text(others[0].kind) } else if (others.isNotEmpty()) Box {
+                        var pick by remember { mutableStateOf(false) }; TextButton({ pick = true }) { Text("Формат") }
+                        DropdownMenu(pick, { pick = false }) { others.forEach { o -> DropdownMenuItem({ Text(o.kind) }, { pick = false; onFormat(o) }) } }
+                    }
                 }
             }
         }

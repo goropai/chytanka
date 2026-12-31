@@ -16,6 +16,7 @@ import io.github.goropai.chytanka.core.book.Place
 import io.github.goropai.chytanka.core.book.Relocator
 import io.github.goropai.chytanka.core.book.TitlePage
 import io.github.goropai.chytanka.core.convert.Converters
+import io.github.goropai.chytanka.core.convert.FolderBook
 import io.github.goropai.chytanka.core.translate.GeminiEngine
 import io.github.goropai.chytanka.core.translate.NameFinder
 import io.github.goropai.chytanka.ocr.OcrHead
@@ -57,23 +58,30 @@ class Library(private val context: Context, private val dao: Books) {
             withContext(Dispatchers.IO) {
                 try {
                     scanning.value = "Пошук файлів"
-                    val found = ArrayList<File>(); val audio = HashMap<File, MutableList<File>>()
-                    for (r in roots()) r.walkTopDown().onEnter { d -> !d.name.startsWith(".") && !(d.name == "Android" && d.parentFile == r) && !File(d, ".nomedia").exists() || d == r }.forEach { f ->
+                    val found = ArrayList<File>(); val folders = HashMap<File, List<File>>(); val audio = HashMap<File, MutableList<File>>()
+                    for (r in roots()) { val texts = ArrayList<File>(); r.walkTopDown().onEnter { d -> !d.name.startsWith(".") && !(d.name == "Android" && d.parentFile == r) && !File(d, ".nomedia").exists() || d == r }.forEach { f ->
                         currentCoroutineContext().ensureActive()
                         if (!f.isFile) return@forEach
-                        val ext = Converters.formatOf(f.name)
+                        val ext = Converters.formatOf(f.name); if (ext in formats) texts += f
                         when {
                             ext in audioFormats -> audio.getOrPut(f.parentFile!!) { ArrayList() } += f
                             ext in formats && acceptable(f, ext) -> found += f
                         }
-                    }
+                    }; folders += FolderBook.find(r, texts, standard.mapTo(hashSetOf(r)) { File(r, it) }) }
+                    // Сторінки теки-книги окремими книгами не показуємо.
+                    val inside = folders.values.flatten().mapTo(HashSet()) { it.path }; found.removeAll { it.path in inside }
                     val known = dao.list().associateBy { it.path }
-                    val present = found.mapTo(HashSet()) { it.path }
-                    known.values.forEach { b -> val gone = b.path !in present && !File(b.path).exists(); if (gone != b.missing) dao.missing(b.id, gone) }
+                    val present = found.mapTo(HashSet()) { it.path }; folders.keys.forEach { present += it.path }
+                    known.values.forEach { b -> val gone = b.path !in present && (b.isFolder || b.path in inside || !File(b.path).exists()); if (gone != b.missing) dao.missing(b.id, gone) }
                     for (f in found) {
                         val old = known[f.path]
                         if (old == null) dao.insert(Book(path = f.path, format = Converters.formatOf(f.name), size = f.length(), modified = f.lastModified(), added = System.currentTimeMillis(), title = f.name.substringBeforeLast('.')))
                         else if (old.size != f.length() || old.modified != f.lastModified()) dao.update(old.copy(size = f.length(), modified = f.lastModified(), scanned = false))
+                    }
+                    for ((dir, parts) in folders) {
+                        val old = known[dir.path]; val (size, modified) = sum(parts)
+                        if (old == null) dao.insert(Book(path = dir.path, format = Book.FOLDER, size = size, modified = modified, added = System.currentTimeMillis(), title = dir.name))
+                        else if (old.size != size || old.modified != modified) dao.update(old.copy(size = size, modified = modified, scanned = false, missing = false))
                     }
                     scanAudio(audio)
                     val fresh = dao.list().filter { !it.scanned && !it.missing }
@@ -82,6 +90,10 @@ class Library(private val context: Context, private val dao: Books) {
             }
         }
     }
+
+    private val standard = listOf("Download", "Downloads", "Documents", "Books", "Music", "Pictures", "DCIM", "Movies", "Podcasts", "Audiobooks", "Recordings", "Android")
+    private fun sum(parts: List<File>) = parts.sumOf { it.length() } to (parts.maxOfOrNull { it.lastModified() } ?: 0)
+    private fun parts(dir: File) = FolderBook.find(dir.parentFile!!, dir.walkTopDown().onEnter { !it.name.startsWith(".") }.filter { it.isFile }.toList(), setOf(dir.parentFile!!))[dir] ?: throw IOException("У теці немає сторінок книги: ${dir.path}")
 
     /** Дрібні службові .txt/.html/.md не вважаємо книгами. */
     private fun acceptable(f: File, ext: String) = f.length() > when (ext) { "txt", "html", "htm", "md" -> 8_000L; else -> 200L }
@@ -93,6 +105,9 @@ class Library(private val context: Context, private val dao: Books) {
                 pdfCover(f, cover)
                 val n = runCatching { pdfName(b) }.getOrElse { if (it is CancellationException) throw it; TitlePage.parse(f.nameWithoutExtension) }
                 dao.meta(b.id, n.title, n.authors.joinToString(", "), null, null, b.language, null, coverOf(b.id))
+            } else if (b.isFolder) {
+                // Сотні сторінок збираємо лише під час відкриття, а не під час перегляду файлів.
+                val n = TitlePage.parse(f.name); dao.meta(b.id, n.title, n.authors.joinToString(", "), null, null, FolderBook.language(parts(f)), null, coverOf(b.id))
             } else if (b.format in setOf("txt", "html", "htm", "md", "docx", "rtf") && f.length() > 3_000_000) dao.meta(b.id, b.title, "", null, null, null, null, coverOf(b.id))
             else EpubBook(epub(b)).use { e ->
                 e.coverPath?.let { e.bytes(it) }?.let { saveCover(it, cover) }
@@ -134,6 +149,17 @@ class Library(private val context: Context, private val dao: Books) {
         PDFBoxResourceLoader.init(context); val tmp = File(context.cacheDir, "pdf").apply { mkdirs() }
         try { PdfExtract.head(File(b.path), tmp) } finally { tmp.listFiles()?.forEach { it.delete() } }
     } }
+
+    /** Усі формати книги [id], від найзручнішого. */
+    suspend fun forms(id: Long): List<Book> = withContext(Dispatchers.Default) { val l = dao.list(); l.firstOrNull { it.id == id }?.let { b -> Title.of(l.filter { it.id == id || !it.trashed && !it.missing }).first { t -> t.forms.any { it.id == b.id } }.forms }.orEmpty() }
+
+    /** Частка книги, з якої відкрити її після перемикання формату; забирає той екран, що відкриває. */
+    val shares = java.util.concurrent.ConcurrentHashMap<Long, Float>()
+    /** Перемикання з [from] на [to]: якщо в іншому форматі вже те саме місце, лишаємо його точним. */
+    suspend fun carry(from: Long, to: Long) {
+        val a = dao.get(from)?.progress ?: return; val b = dao.get(to)?.progress ?: return
+        if (kotlin.math.abs(a - b) > .01f) shares[to] = a
+    }
 
     /** Після розпізнавання в книзі з'явився текст титулу. */
     suspend fun refresh(id: Long) { dao.get(id)?.takeIf { !it.named }?.let { withContext(Dispatchers.IO) { describe(it) } } }
@@ -215,10 +241,12 @@ class Library(private val context: Context, private val dao: Books) {
         if (!f.exists()) throw IOException("Файл не знайдено: ${b.path}")
         if (b.format == "epub") return f
         val ocr = if (b.format == "pdf") OcrStore(context, b).stamp else null
-        val out = File(epubs, "${b.id}-${f.length()}-${f.lastModified()}-v$CONVERTER${ocr?.let { "-o$it" }.orEmpty()}.epub")
+        val parts = if (b.isFolder) withContext(Dispatchers.IO) { parts(f) } else emptyList()
+        val (size, modified) = if (b.isFolder) sum(parts) else f.length() to f.lastModified()
+        val out = File(epubs, "${b.id}-$size-$modified-v${if (b.isFolder) FOLDERS else CONVERTER}${ocr?.let { "-o$it" }.orEmpty()}.epub")
         return convertLock.withLock {
             if (!out.exists()) {
-                runInterruptible(Dispatchers.IO) { if (b.format == "pdf") pdf(f, out, b) else Converters.toEpub(f, out) }
+                runInterruptible(Dispatchers.IO) { if (b.format == "pdf") pdf(f, out, b) else if (b.isFolder) folder(f, parts, out, b) else Converters.toEpub(f, out) }
                 val old = epubs.listFiles()?.filter { it.name.startsWith("${b.id}-") && it != out }.orEmpty()
                 old.maxByOrNull { it.lastModified() }?.let { relocate(b.id, it, out) }
                 old.forEach { it.delete() }
@@ -243,6 +271,10 @@ class Library(private val context: Context, private val dao: Books) {
         try { PdfExtract.textless(File(b.path), tmp) { n, total -> if (Thread.interrupted()) throw InterruptedException(); converting.value = n.toFloat() / total } }
         finally { converting.value = null; tmp.listFiles()?.forEach { it.delete() } }
     } }
+
+    private fun folder(f: File, parts: List<File>, out: File, b: Book) = try {
+        FolderBook.convert(f, parts, b.title, b.author.split(", ").filter { it.isNotBlank() }, out) { n, total -> if (Thread.interrupted()) throw InterruptedException(); converting.value = n.toFloat() / total }
+    } finally { converting.value = null }
 
     private fun pdf(f: File, out: File, b: Book) {
         PDFBoxResourceLoader.init(context)
@@ -269,7 +301,7 @@ class Library(private val context: Context, private val dao: Books) {
 
     companion object {
         /** Збільшити після змін у перетворенні книг, щоб раніше перетворені було оновлено. */
-        private const val CONVERTER = 5
+        private const val CONVERTER = 5; private const val FOLDERS = 2
         val formats = Converters.textFormats + "pdf"
         val audioFormats = setOf("mp3", "m4a", "m4b", "ogg", "opus", "flac", "aac", "wav")
 

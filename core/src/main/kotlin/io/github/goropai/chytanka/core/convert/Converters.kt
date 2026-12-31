@@ -133,23 +133,28 @@ object Converters {
         val name = title ?: doc.title().ifBlank { source?.nameWithoutExtension ?: "Документ" }
         EpubWriter(out.outputStream(), BookMetadata(name, language = doc.selectFirst("html")?.attr("lang")?.ifBlank { null } ?: guessLanguage(doc.text()))).run {
             doc.select("script,iframe,object,noscript,link,meta,form,button,input,style").remove()
-            for (img in doc.select("img[src]")) {
-                val src = img.attr("src")
-                val data = runCatching {
-                    if (src.startsWith("data:")) java.util.Base64.getMimeDecoder().decode(src.substringAfter(','))
-                    else if (":" in src || source == null) null
-                    else {
-                        // Лише файли поруч із документом: «../../» назовні не виходить.
-                        val root = source.absoluteFile.parentFile.canonicalFile
-                        File(root, percentDecode(src.substringBefore('?'))).canonicalFile
-                            .takeIf { it.isFile && it.startsWith(root) && it.length() < 40_000_000 }?.readBytes()
-                    }
-                }.getOrNull()
-                if (data == null || EpubWriter.sniffImage(data) == null) img.remove()
-                else { val href = image("i${data.contentHashCode().toUInt()}", data); img.clearAttributes().attr("src", href).attr("alt", "") }
-            }
+            embed(doc, source)
             splitHtml(doc.body(), name)
             finish()
+        }
+    }
+
+    /** Переносить картинки документа в книгу; недоступні прибирає. */
+    fun EpubWriter.embed(doc: Element, source: File?) {
+        for (img in doc.select("img[src]")) {
+            val src = img.attr("src")
+            val data = runCatching {
+                if (src.startsWith("data:")) java.util.Base64.getMimeDecoder().decode(src.substringAfter(','))
+                else if (":" in src || source == null) null
+                else {
+                    // Лише файли поруч із документом: «../../» назовні не виходить.
+                    val root = source.absoluteFile.parentFile.canonicalFile
+                    File(root, percentDecode(src.substringBefore('?'))).canonicalFile
+                        .takeIf { it.isFile && it.startsWith(root) && it.length() < 40_000_000 }?.readBytes()
+                }
+            }.getOrNull()
+            if (data == null || EpubWriter.sniffImage(data) == null) img.remove()
+            else { val href = image("i${data.contentHashCode().toUInt()}", data); img.clearAttributes().attr("src", href).attr("alt", "") }
         }
     }
 

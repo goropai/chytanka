@@ -22,7 +22,31 @@ data class Book(
 ) {
     /** Дочитано до кінця або позначено вручну: у багатьох книгах після тексту йдуть примітки, які не гортають. toRead лишився від давнього розділу. */
     val finished get() = haveRead || progress >= .995f
+    /** Книга з багатьох файлів в одній теці: [path] вказує на теку. */
+    val isFolder get() = format == FOLDER
+    val kind get() = if (isFolder) "ТЕКА" else format.uppercase()
     val stage get() = when { finished -> Stage.DONE; progress > 0 -> Stage.READING; else -> Stage.WANT }
+    companion object { const val FOLDER = "folder" }
+}
+
+/**
+ * Книга у списку: один запис на всі [forms] - формати тієї самої книги, від найзручнішого.
+ * [lead] - формат, який читали останнім; його місце читання й показуємо, решта відомостей спільна.
+ */
+class Title(val forms: List<Book>) {
+    val lead: Book = (forms.filter { it.opened > 0 }.maxByOrNull { it.opened } ?: forms.first()).let { l ->
+        if (forms.size == 1) l else {
+            val name = forms.firstOrNull { it.named } ?: forms.first()
+            l.copy(
+                title = name.title, author = name.author.ifEmpty { forms.firstOrNull { it.author.isNotEmpty() }?.author.orEmpty() }, named = name.named,
+                cover = forms.mapNotNull { it.cover }.let { c -> c.firstOrNull { it.substringAfterLast('/').startsWith("u") } ?: c.firstOrNull() },
+                series = forms.firstNotNullOfOrNull { it.series }, seriesIndex = forms.firstNotNullOfOrNull { it.seriesIndex }, language = l.language ?: forms.firstNotNullOfOrNull { it.language }, description = forms.firstNotNullOfOrNull { it.description },
+                favorite = forms.any { it.favorite }, haveRead = forms.any { it.haveRead }, added = forms.minOf { it.added },
+            )
+        }
+    }
+    val kinds get() = forms.map { it.kind }.distinct()
+    companion object { fun of(books: List<Book>) = io.github.goropai.chytanka.core.convert.Editions.group(books, { if (it.isFolder) it.path + "/" else it.path }, { it.format }).map { Title(it) } }
 }
 
 /** Частини «Вибраного»; визначаються самі за місцем читання. */

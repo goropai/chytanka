@@ -46,4 +46,31 @@ with zipfile.ZipFile(os.path.join(out, 'qa_docx.docx'), 'w', zipfile.ZIP_DEFLATE
     z.writestr('_rels/.rels', '<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="r1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>')
     z.writestr('word/styles.xml', '<?xml version="1.0"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:pPr><w:outlineLvl w:val="0"/></w:pPr></w:style></w:styles>')
     z.writestr('word/document.xml', '<?xml version="1.0" encoding="utf-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>' + ''.join(para(f'Розділ {n}', 'Heading1') + ''.join(para(p) for p in uk * 6) for n in (1, 2)) + '</w:body></w:document>')
+# Книга із серією, обкладинкою та посиланням на примітку в іншому розділі.
+with zipfile.ZipFile(os.path.join(out, 'qa_notes.epub'), 'w', zipfile.ZIP_DEFLATED) as z:
+    z.writestr('mimetype', 'application/epub+zip', zipfile.ZIP_STORED)
+    z.writestr('META-INF/container.xml', '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="O/c.opf" media-type="application/oebps-package+xml"/></rootfiles></container>')
+    z.writestr('O/c.opf', '<?xml version="1.0" encoding="utf-8"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="id">qa_notes</dc:identifier><dc:title>QA Notes</dc:title><dc:creator>QA Tester</dc:creator><dc:language>en</dc:language><meta name="calibre:series" content="QA Series"/><meta name="calibre:series_index" content="1"/><meta name="cover" content="i"/></metadata><manifest><item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/><item id="c2" href="c2.xhtml" media-type="application/xhtml+xml"/><item id="c3" href="c3.xhtml" media-type="application/xhtml+xml"/><item id="n" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/><item id="i" href="i.png" media-type="image/png" properties="cover-image"/></manifest><spine><itemref idref="c1"/><itemref idref="c2"/><itemref idref="c3"/></spine></package>')
+    page = lambda b: f'<?xml version="1.0" encoding="utf-8"?><html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>QA Notes</title></head><body>{b}</body></html>'
+    z.writestr('O/nav.xhtml', page('<nav epub:type="toc"><ol><li><a href="c1.xhtml">Chapter 1</a></li><li><a href="c2.xhtml">Chapter 2</a></li><li><a href="c3.xhtml">Notes</a></li></ol></nav>'))
+    z.writestr('O/c1.xhtml', page('<h1>Chapter 1</h1><p>' + en[0] + ' <a href="c3.xhtml#n1">See note one</a></p>' + ''.join(f'<p>{x}</p>' for x in en * 6)))
+    z.writestr('O/c2.xhtml', page('<h1>Chapter 2</h1>' + ''.join(f'<p>{x}</p>' for x in en * 8)))
+    z.writestr('O/c3.xhtml', page('<h1>Notes</h1>' + ''.join(f'<p id="n{i}">Note {i}. {en[i % 3]}</p>' for i in range(1, 6)))); z.writestr('O/i.png', png(300, 450))
+write('qa_rtf.rtf', '{\\rtf1\\ansi\\ansicpg1251 {\\b QA RTF}\\par ' + ''.join(''.join(c if ord(c) < 128 else f'\\u{ord(c)}?' for c in p) + '\\par ' for p in uk * 8) + '}')
+# Курс у теці: одна книга. Меню, кнопки й реклама повторюються, у відповідях правильний варіант позначено лише значком.
+def course(path, body, article=True):
+    f = os.path.join(out, 'QA Course', *path.split('/')); os.makedirs(os.path.dirname(f), exist_ok=True)
+    menu = '<div><a href="#">SITE MENU</a> <a href="#">SITE LOGIN</a></div>'; ad = '<p>SITE ADVERT <a href="https://example.com">example.com</a></p>'
+    with open(f, 'w', encoding='utf8') as h: h.write(f'<html lang="uk"><head><meta charset="utf-8"><title>x</title><style>.a{{color:red}}</style></head><body><header>SITE HEADER</header><main>{menu}' + (f'{ad}{body}{ad}{ad}' if article else body) + '<button>SITE BUTTON</button></main></body></html>')
+lesson = lambda n, t: f'<h1>{t}</h1>' + ''.join(f'<p>Урок {n}, абзац {i + 1}. {uk[i % 3]}</p>' for i in range(12)) + f'<pre>lamp {n}\n  on</pre>'
+for n, t in (('1. Початок/1.1 Маяк', 'Маяк'), ('1. Початок/1.2 Лампа', 'Лампа'), ('2. Море/2.1 Човен', 'Човен'), ('2. Море/2.2 Вітер', 'Вітер'), ('10. Кінець/10.1 Берег', 'Берег')): course(n + '.html', lesson(n.split('/')[1].split()[0], t))
+option = lambda t, ok: '<div class="row"><span>' + ('<svg><path d="M9 16.17L4.83 12"/></svg>' if ok else '') + f'</span><div>{t}</div></div>'
+course('1. Початок/1.1 Тест/Питання 1.html', '<h3>Хто запалював лампу?</h3><button>Доглядач</button><button>Єнот</button>', False)
+course('1. Початок/1.1 Тест/Питання 2.html', '<h3>Коли запалювали лампу?</h3><button>Щовечора</button><button>Ніколи</button>', False)
+course('1. Початок/1.1 Тест/Відповіді.html', '<div>' + option('Доглядач', True) + option('Єнот', False) + '</div><div>' + option('Щовечора', True) + option('Ніколи', False) + '</div>', False)
+# Одна книга в трьох форматах: однакове ім'я файлу в одній теці, у списку - один запис.
+import shutil
+os.makedirs(os.path.join(out, 'QA Formats'), exist_ok=True)
+for src in ('qa_uk.epub', 'qa_pdf.pdf', 'qa_fb2.fb2'):
+    if os.path.exists(os.path.join(out, src)): shutil.copyfile(os.path.join(out, src), os.path.join(out, 'QA Formats', 'QA Tester - Three Formats' + os.path.splitext(src)[1]))
 print(*sorted(os.listdir(out)), sep='\n')

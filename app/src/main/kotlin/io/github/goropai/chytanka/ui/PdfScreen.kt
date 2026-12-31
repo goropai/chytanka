@@ -30,6 +30,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.goropai.chytanka.app
 import io.github.goropai.chytanka.data.Book
 import io.github.goropai.chytanka.data.ReaderTheme
+import kotlin.math.roundToInt
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.sync.Mutex
@@ -48,17 +49,17 @@ private class PdfDoc(file: File) {
 }
 
 @Composable
-fun PdfScreen(id: Long, onClose: () -> Unit, onText: () -> Unit) {
+fun PdfScreen(id: Long, onClose: () -> Unit, texts: List<Book>, onFormat: (Book) -> Unit, onText: () -> Unit) {
     val context = LocalContext.current; val app = context.app; val scope = rememberCoroutineScope(); val s by app.prefs.flow.collectAsStateWithLifecycle()
     var doc by remember { mutableStateOf<PdfDoc?>(null) }; var book by remember { mutableStateOf<Book?>(null) }; var error by remember { mutableStateOf<String?>(null) }; var ratio by remember { mutableFloatStateOf(1.4f) }; var menu by remember { mutableStateOf(false) }
     var auto by remember { mutableStateOf(false) }; var running by remember { mutableStateOf(false) }
-    LaunchedEffect(id) { try { val b = app.dao.get(id)!!; val d = withContext(Dispatchers.IO) { PdfDoc(File(b.path)) }; ratio = d.ratio(); book = b; doc = d } catch (e: CancellationException) { throw e } catch (e: Exception) { error = "Не вдалося відкрити PDF: ${e.message}" } }
+    LaunchedEffect(id) { try { val b = app.dao.get(id)!!; val d = withContext(Dispatchers.IO) { PdfDoc(File(b.path)) }; ratio = d.ratio(); val share = app.library.shares.remove(id); book = if (share != null) b.copy(page = (share * d.count).roundToInt() - 1) else b; doc = d } catch (e: CancellationException) { throw e } catch (e: Exception) { error = "Не вдалося відкрити PDF: ${e.message}" } }
     DisposableEffect(Unit) { onDispose { doc?.let { d -> app.scope.launch { d.close() } } } }
     BackHandler(menu) { menu = false }; BackHandler(auto) { auto = false; running = false }
     ReaderWindow(menu, if (running) s.copy(keepScreen = true) else s)
     Box(Modifier.fillMaxSize().background(if (s.theme == ReaderTheme.DAY) Color(0xFFD8D8D8) else lerp(parseColor(s.theme.bg), Color.Gray, .15f))) {
         val d = doc
-        if (d == null) { if (error != null) Column(Modifier.align(Alignment.Center).padding(32.dp)) { Text(error!!); TextButton(onClose) { Text("Назад") } } else CircularProgressIndicator(Modifier.align(Alignment.Center)); return@Box }
+        if (d == null) { if (error != null) Column(Modifier.align(Alignment.Center).padding(32.dp)) { Text(error!!); texts.forEach { t -> Button({ onFormat(t) }) { Text("Відкрити ${t.kind}") } }; TextButton(onClose) { Text("Назад") } } else CircularProgressIndicator(Modifier.align(Alignment.Center)); return@Box }
         val list = rememberLazyListState(book!!.page.coerceIn(0, d.count - 1)); var zoom by remember { mutableFloatStateOf(1f) }; val sideways = rememberScrollState()
         LaunchedEffect(list) { snapshotFlow { list.firstVisibleItemIndex to (list.layoutInfo.visibleItemsInfo.isNotEmpty() && !list.canScrollForward) }.distinctUntilChanged().collect { (p, end) -> app.dao.page(id, p, if (end) 1f else (p + 1f) / d.count, System.currentTimeMillis()) } }
         LaunchedEffect(Unit) { Keys.page.collect { x -> if (auto) app.prefs.update { it.copy(autoPdf = (it.autoPdf - x).coerceIn(AutoScroll.levels)) } else list.animateScrollBy(x * list.layoutInfo.viewportSize.height * .9f) } }
@@ -92,7 +93,9 @@ fun PdfScreen(id: Long, onClose: () -> Unit, onText: () -> Unit) {
             Surface(Modifier.align(Alignment.BottomCenter), tonalElevation = 3.dp, shadowElevation = 6.dp) { Column(Modifier.navigationBarsPadding().padding(12.dp, 6.dp)) {
                 Text("Сторінка ${now + 1} з ${d.count}", Modifier.align(Alignment.CenterHorizontally), style = MaterialTheme.typography.bodySmall)
                 Slider(now.toFloat(), { scope.launch { list.scrollToItem(it.toInt()) } }, valueRange = 0f..(d.count - 1).coerceAtLeast(1).toFloat())
-                Button({ scope.launch { app.dao.textMode(id, true); onText() } }, Modifier.align(Alignment.CenterHorizontally)) { Icon(Icons.AutoMirrored.Filled.Article, null); Spacer(Modifier.width(8.dp)); Text("Режим тексту: озвучення, пошук, цитати") }
+                // Книга є й текстовим файлом: перетворювати сторінки на текст не потрібно.
+                if (texts.isNotEmpty()) Row(Modifier.align(Alignment.CenterHorizontally).horizontalScroll(rememberScrollState()), Arrangement.spacedBy(8.dp)) { texts.forEach { t -> Button({ onFormat(t) }) { Icon(Icons.AutoMirrored.Filled.Article, null); Spacer(Modifier.width(8.dp)); Text(if (texts.size == 1) "${t.kind}: озвучення, пошук, цитати" else t.kind) } } }
+                else Button({ scope.launch { app.dao.textMode(id, true); onText() } }, Modifier.align(Alignment.CenterHorizontally)) { Icon(Icons.AutoMirrored.Filled.Article, null); Spacer(Modifier.width(8.dp)); Text("Режим тексту: озвучення, пошук, цитати") }
                 TextButton({ menu = false; auto = true; running = true }, Modifier.align(Alignment.CenterHorizontally)) { Icon(Icons.Default.KeyboardDoubleArrowDown, null); Spacer(Modifier.width(8.dp)); Text("Автопрокрутка") }
             } }
         }

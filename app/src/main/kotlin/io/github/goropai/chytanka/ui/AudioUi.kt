@@ -58,7 +58,7 @@ fun PlayerScreen(id: Long, back: () -> Unit) {
     var playing by remember { mutableStateOf(false) }; var track by remember { mutableIntStateOf(0) }; var pos by remember { mutableLongStateOf(0) }; var length by remember { mutableLongStateOf(0) }; var drag by remember { mutableStateOf<Float?>(null) }; var tracks by remember { mutableStateOf<List<File>>(emptyList()) }; var list by remember { mutableStateOf(false) }; var speed by remember { mutableFloatStateOf(1f) }
     DisposableEffect(id) {
         val f = AudioService.connect(context)
-        f.addListener({ runCatching { f.get() }.getOrNull()?.let { ctl -> scope.launch { app.dao.getAudio(id)?.let { a -> tracks = withContext(Dispatchers.IO) { Library.tracks(File(a.path)) }; speed = a.speed; AudioService.load(ctl, a, a.played == 0L || ctl.isPlaying); c = ctl } } } }, ContextCompat.getMainExecutor(context))
+        f.addListener({ runCatching { f.get() }.getOrNull()?.let { ctl -> scope.launch { app.dao.getAudio(id)?.let { a -> tracks = withContext(Dispatchers.IO) { Library.tracks(File(a.path)) }; speed = a.speed; AudioService.load(ctl, a); c = ctl } } } }, ContextCompat.getMainExecutor(context))
         onDispose { MediaController.releaseFuture(f) }
     }
     LaunchedEffect(c) { val p: Player = c ?: return@LaunchedEffect; while (true) { playing = p.isPlaying; track = p.currentMediaItemIndex; pos = p.currentPosition; length = p.duration.coerceAtLeast(0); delay(300) } }
@@ -72,7 +72,7 @@ fun PlayerScreen(id: Long, back: () -> Unit) {
             Row(Modifier.fillMaxWidth().padding(vertical = 12.dp), Arrangement.SpaceEvenly, Alignment.CenterVertically) {
                 IconButton({ c?.seekToPreviousMediaItem() }) { Icon(Icons.Default.SkipPrevious, "Попередня доріжка") }
                 IconButton({ c?.seekBack() }) { Icon(Icons.Default.Replay, "Назад на 15 секунд") }
-                FilledIconButton({ c?.let { if (it.isPlaying) it.pause() else { if (it.playbackState == Player.STATE_IDLE) it.prepare(); it.play() } } }, Modifier.size(72.dp)) { Icon(if (playing) Icons.Default.Pause else Icons.Default.PlayArrow, if (playing) "Пауза" else "Слухати", Modifier.size(40.dp)) }
+                FilledIconButton({ c?.let { if (it.isPlaying) it.pause() else { if (it.playbackState == Player.STATE_IDLE) it.prepare(); if (it.playbackState == Player.STATE_ENDED) it.seekTo(0, 0); it.play() } } }, Modifier.size(72.dp)) { Icon(if (playing) Icons.Default.Pause else Icons.Default.PlayArrow, if (playing) "Пауза" else "Слухати", Modifier.size(40.dp)) }
                 IconButton({ c?.seekForward() }) { Icon(Icons.Default.Forward30, "Вперед на 30 секунд") }
                 IconButton({ c?.seekToNextMediaItem() }) { Icon(Icons.Default.SkipNext, "Наступна доріжка") }
             }
