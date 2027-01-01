@@ -53,7 +53,7 @@ fun PdfScreen(id: Long, onClose: () -> Unit, texts: List<Book>, onFormat: (Book)
     val context = LocalContext.current; val app = context.app; val scope = rememberCoroutineScope(); val s by app.prefs.flow.collectAsStateWithLifecycle()
     var doc by remember { mutableStateOf<PdfDoc?>(null) }; var book by remember { mutableStateOf<Book?>(null) }; var error by remember { mutableStateOf<String?>(null) }; var ratio by remember { mutableFloatStateOf(1.4f) }; var menu by remember { mutableStateOf(false) }
     var auto by remember { mutableStateOf(false) }; var running by remember { mutableStateOf(false) }
-    LaunchedEffect(id) { try { val b = app.dao.get(id)!!; val d = withContext(Dispatchers.IO) { PdfDoc(File(b.path)) }; ratio = d.ratio(); val share = app.library.shares.remove(id); book = if (share != null) b.copy(page = (share * d.count).roundToInt() - 1) else b; doc = d } catch (e: CancellationException) { throw e } catch (e: Exception) { error = "Не вдалося відкрити PDF: ${e.message}" } }
+    LaunchedEffect(id) { try { val b = app.dao.get(id)!!; val d = withContext(Dispatchers.IO) { PdfDoc(app.library.file(b)) }; ratio = d.ratio(); val share = app.library.shares.remove(id); book = if (share != null) b.copy(page = (share * d.count).roundToInt() - 1) else b; doc = d } catch (e: CancellationException) { throw e } catch (e: Exception) { error = "Не вдалося відкрити PDF: ${e.message}" } }
     DisposableEffect(Unit) { onDispose { doc?.let { d -> app.scope.launch { d.close() } } } }
     BackHandler(menu) { menu = false }; BackHandler(auto) { auto = false; running = false }
     ReaderWindow(menu, if (running) s.copy(keepScreen = true) else s)

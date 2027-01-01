@@ -157,7 +157,7 @@ private fun Home(jump: Section?, jumped: () -> Unit, go: (Route) -> Unit) {
             else -> go(open(b))
         }
     }
-    fun folder(b: Book) = File(b.path).parent.orEmpty()
+    fun folder(b: Book) = b.folder
     fun groups(b: Book): List<String> = when (section) {
         Section.AUTHORS -> b.author.split(", ").map { it.trim() }.filter { it.isNotEmpty() }.ifEmpty { listOf("Невідомий автор") }
         Section.SERIES -> listOfNotNull(b.series); Section.FORMATS -> byLead[b.id]?.kinds ?: listOf(b.kind); Section.FOLDERS -> listOf(folder(b))
@@ -256,7 +256,7 @@ private fun BookRow(b: Book, forms: List<Book>, open: () -> Unit, menu: () -> Un
         if (b.author.isNotEmpty()) Text(b.author, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         b.series?.let { Text(it + (b.seriesIndex?.let { n -> " #$n" } ?: ""), maxLines = 1, style = MaterialTheme.typography.bodySmall) }
         Spacer(Modifier.height(4.dp))
-        Text(listOfNotNull(forms.map { it.kind }.distinct().joinToString(", "), fileSize(b.size), b.language?.uppercase(), if (b.progress > 0) "${(b.progress * 100).toInt()}%" else null).joinToString(" · "), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(listOfNotNull(forms.map { it.kind }.distinct().joinToString(", ") + (b.archive?.let { " (архів ${it.substringAfterLast('.').uppercase()})" } ?: ""), fileSize(b.size), b.language?.uppercase(), if (b.progress > 0) "${(b.progress * 100).toInt()}%" else null).joinToString(" · "), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         if (b.progress > 0) LinearProgressIndicator({ b.progress }, Modifier.fillMaxWidth().padding(top = 4.dp))
     }
     IconButton(menu) { Icon(Icons.Default.MoreVert, "Дії з книгою") }
@@ -268,13 +268,15 @@ private fun BookSheet(b: Book, forms: List<Book>, shelves: List<Shelf>, links: L
     val context = LocalContext.current; val app = context.app; val scope = rememberCoroutineScope(); var translate by remember { mutableStateOf(false) }; var confirm by remember { mutableStateOf(false) }
     var rename by remember { mutableStateOf(false) }; if (rename) { NameDialog(b, forms, close); return }
     if (translate) { TranslateBookDialog(forms.firstOrNull { it.format != "pdf" } ?: b, close, { close(); go(Route.Settings) }, { close(); go(Route.Translations) }); return }
+    val packs = forms.mapNotNull { it.archive }.distinct()
+    if (confirm && packs.isNotEmpty()) { DeleteArchive(b, forms, packs, close); return }
     if (confirm) { AlertDialog(close, title = { Text(if (forms.size > 1) "Видалити файли назавжди?" else "Видалити файл назавжди?") }, text = { Text("${b.title}\n\n${forms.joinToString("\n") { it.path }}") }, confirmButton = { TextButton({ app.scope.launch { forms.forEach { x -> if (File(x.path).delete() || !File(x.path).exists()) app.dao.delete(x.id) else android.widget.Toast.makeText(context, "Не вдалося видалити файл", android.widget.Toast.LENGTH_LONG).show() } }; close() }) { Text("Видалити") } }, dismissButton = { TextButton(close) { Text("Скасувати") } }); return }
     fun set(f: (Book) -> Book) { app.scope.launch { forms.forEach { x -> app.dao.get(x.id)?.let { app.dao.update(f(it)) } } } }
     ModalBottomSheet(close, sheetState = rememberModalBottomSheetState(true)) { Column(Modifier.verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
-        Text(b.title, Modifier.padding(20.dp, 0.dp), style = MaterialTheme.typography.titleMedium); Text(forms.joinToString("\n") { it.path }, Modifier.padding(20.dp, 4.dp), style = MaterialTheme.typography.bodySmall)
+        Text(b.title, Modifier.padding(20.dp, 0.dp), style = MaterialTheme.typography.titleMedium); Text(forms.joinToString("\n") { it.shownPath }, Modifier.padding(20.dp, 4.dp), style = MaterialTheme.typography.bodySmall)
         b.description?.let { Text(it, Modifier.padding(20.dp, 6.dp), maxLines = 6, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium) }
         @Composable fun act(t: String, i: ImageVector, on: Boolean = false, f: () -> Unit) = ListItem({ Text(t) }, Modifier.clickable(onClick = f), leadingContent = { Icon(i, null, tint = if (on) MaterialTheme.colorScheme.primary else LocalContentColor.current) }, colors = ListItemDefaults.colors(containerColor = Color.Transparent), trailingContent = if (on) { { Icon(Icons.Default.Check, null) } } else null)
-        if (b.trashed) { act("Відновити", Icons.Default.Restore) { set { it.copy(trashed = false) }; close() }; if (!b.isFolder) act(if (forms.size > 1) "Видалити файли назавжди" else "Видалити файл назавжди", Icons.Default.DeleteForever) { confirm = true } } else {
+        if (b.trashed) { act("Відновити", Icons.Default.Restore) { set { it.copy(trashed = false) }; close() }; if (!b.isFolder) act(if (packs.isNotEmpty()) "Видалити архів назавжди" else if (forms.size > 1) "Видалити файли назавжди" else "Видалити файл назавжди", Icons.Default.DeleteForever) { confirm = true } } else {
             act("Перекласти", Icons.Default.Translate) { translate = true }
             val text = forms.any { it.format != "pdf" }
             if (forms.size > 1) forms.filter { it.id != b.id }.forEach { x -> act("Відкрити ${x.kind}", if (x.format == "pdf") Icons.Default.PictureAsPdf else Icons.AutoMirrored.Filled.Article) { scope.launch { app.library.carry(b.id, x.id); close(); go(page(x)) } } }
@@ -287,6 +289,23 @@ private fun BookSheet(b: Book, forms: List<Book>, shelves: List<Shelf>, links: L
             act("До кошика", Icons.Default.Delete) { set { it.copy(trashed = true) }; close() }
         }
     } }
+}
+
+/** Книгу з архіву окремо не видалити: зникає весь файл архіву, тому спершу показуємо, що ще в ньому є. */
+@Composable
+private fun DeleteArchive(b: Book, forms: List<Book>, packs: List<String>, close: () -> Unit) {
+    val context = LocalContext.current; val app = context.app; var others by remember { mutableStateOf<List<Book>?>(null) }
+    LaunchedEffect(b.id) { val mine = forms.map { it.id }; others = Title.of(app.dao.list().filter { it.archive in packs && !it.missing && it.id !in mine }).map { it.lead } }
+    val rest = others ?: return
+    AlertDialog(close, title = { Text("Видалити архів назавжди?") }, text = { Column(Modifier.verticalScroll(rememberScrollState())) {
+        Text("${b.title}\n\n${(packs + forms.filter { it.archive == null }.map { it.path }).joinToString("\n")}")
+        if (rest.isNotEmpty()) Text("В архіві є й інші книги, вони теж зникнуть (${rest.size}):\n" + rest.take(5).joinToString("\n") { "• ${it.title}" } + (if (rest.size > 5) "\n…" else "") + "\n\nЩоб прибрати лише цю книгу, залиште її в кошику.", Modifier.padding(top = 12.dp))
+    } }, confirmButton = { TextButton({ app.scope.launch {
+        val gone = (packs + forms.filter { it.archive == null }.map { it.path }).filter { File(it).delete() || !File(it).exists() }.toSet()
+        // Решту книг архіву лише позначаємо зниклими: якщо архів повернеться, їхні закладки й місце читання будуть на місці.
+        app.dao.list().filter { it.archive in gone && !it.missing }.forEach { app.dao.missing(it.id, true) }
+        forms.forEach { if ((it.archive ?: it.path) in gone) app.dao.delete(it.id) else android.widget.Toast.makeText(context, "Не вдалося видалити файл", android.widget.Toast.LENGTH_LONG).show() }
+    }; close() }) { Text("Видалити") } }, dismissButton = { TextButton(close) { Text("Скасувати") } })
 }
 
 /** Назва й автори: виправити самому, визначити з книги або спитати модель. */

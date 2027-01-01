@@ -77,7 +77,7 @@ object TessData {
 
 /** Файли розпізнаної книги: завдання, готові сторінки й вирізані зображення. Кожна сторінка зберігається одразу, тож зупинка нічого не втрачає. */
 class OcrStore(c: Context, val book: Book) {
-    val dir = File(c.filesDir, "ocr/${book.id}-${File(book.path).length()}-${File(book.path).lastModified()}")
+    val dir = File(c.filesDir, if (book.archive != null) "ocr/${book.id}-${book.size}-${book.modified}" else "ocr/${book.id}-${File(book.path).length()}-${File(book.path).lastModified()}")
     private val json = Json { ignoreUnknownKeys = true }
     private val jobFile = File(dir, "job.json")
     private fun page(n: Int) = File(dir, "p%05d.json".format(n))
@@ -175,7 +175,7 @@ class OcrRunner(private val c: Context, private val store: OcrStore, private val
         val workers = if (ai == null) deviceWorkers() else ai.parallelism
         try {
             if (device) tools(job, workers)
-            ParcelFileDescriptor.open(File(store.book.path), ParcelFileDescriptor.MODE_READ_ONLY).use { fd -> PdfRenderer(fd).use { pdf ->
+            ParcelFileDescriptor.open(c.app.library.file(store.book), ParcelFileDescriptor.MODE_READ_ONLY).use { fd -> PdfRenderer(fd).use { pdf ->
                 val queue = Channel<Int>(Channel.UNLIMITED); todo.forEach { queue.trySend(it) }; queue.close(); val one = Mutex()
                 coroutineScope { repeat(workers) { launch(Dispatchers.Default) { for (n in queue) {
                     val shot = one.withLock { shoot(pdf, n) }

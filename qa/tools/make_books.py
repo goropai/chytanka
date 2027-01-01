@@ -1,5 +1,5 @@
 """Створює невеликі тестові книги в qa/books. Запуск: python qa/tools/make_books.py"""
-import base64, os, struct, zipfile, zlib
+import base64, io, os, struct, zipfile, zlib
 out = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'books'); os.makedirs(out, exist_ok=True)
 
 def png(w=240, h=120):
@@ -73,4 +73,28 @@ import shutil
 os.makedirs(os.path.join(out, 'QA Formats'), exist_ok=True)
 for src in ('qa_uk.epub', 'qa_pdf.pdf', 'qa_fb2.fb2'):
     if os.path.exists(os.path.join(out, src)): shutil.copyfile(os.path.join(out, src), os.path.join(out, 'QA Formats', 'QA Tester - Three Formats' + os.path.splitext(src)[1]))
+# Книги в архівах. RAR і 7z потребують WinRAR та tar з Windows; без них лишаються раніше створені файли.
+import subprocess, tempfile
+arc = os.path.join(out, 'QA Archives'); os.makedirs(arc, exist_ok=True)
+with tempfile.TemporaryDirectory() as tmp:
+    def book(folder, name, title, lang='uk'):
+        os.makedirs(os.path.join(tmp, folder), exist_ok=True); epub(os.path.join(tmp, folder, name), title, lang); return os.path.join(tmp, folder, name)
+    def pack(name, folder, *opts):
+        to = os.path.join(arc, name); src = os.path.join(tmp, folder)
+        tool = r'C:\Program Files\WinRAR\Rar.exe' if name.endswith('.rar') else r'C:\Windows\System32\tar.exe'
+        if not os.path.exists(tool): return
+        if os.path.exists(to): os.remove(to)
+        subprocess.run([tool, 'a', '-r', '-idq', *opts, to, '*'] if name.endswith('.rar') else [tool, '--format=7zip', '-cf', to, *os.listdir(src)], cwd=src, check=True)
+    # Пара форматів з однаковим іменем - один запис; поруч обкладинка й реклама.
+    book('pair', 'QA Rar Story.epub', 'QA Rar Story'); shutil.copyfile(os.path.join(out, 'qa_pdf.pdf'), os.path.join(tmp, 'pair', 'QA Rar Story.pdf')); open(os.path.join(tmp, 'pair', 'readme.txt'), 'w').write('x' * 9000)
+    pack('qa_rar_pair.rar', 'pair', '-s')
+    for n in (1, 2, 3): book('many', f'QA Seven {n}.epub', f'QA Seven {n}')
+    pack('qa_7z_many.7z', 'many')
+    book('locked', 'QA Locked.epub', 'QA Locked'); pack('qa_locked.rar', 'locked', '-pqa')
+    # Старий архів: імена в кодуванні DOS без позначки UTF-8. Python завжди ставить позначку, тож прибираємо її й підставляємо ім'я самі.
+    name = 'Тека/QA Стара назва.epub'; fake = 'x' * len(name); raw = io.BytesIO()
+    with zipfile.ZipFile(raw, 'w', zipfile.ZIP_DEFLATED) as z: z.write(book('old', 'o.epub', 'QA Zip Old'), fake)
+    write(os.path.join('QA Archives', 'qa_zip_old.zip'), raw.getvalue().replace(fake.encode(), name.encode('cp866')))
+    with zipfile.ZipFile(os.path.join(arc, 'qa_zip_code.zip'), 'w', zipfile.ZIP_DEFLATED) as z:      # програмний код: книгою не є
+        for i in range(30): z.writestr(f'src/readme{i}.txt', 'QA code ' * 2000)
 print(*sorted(os.listdir(out)), sep='\n')

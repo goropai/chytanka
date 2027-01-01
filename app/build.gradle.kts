@@ -11,7 +11,7 @@ val signing = Properties().apply { rootProject.file("keystore.properties").takeI
 
 android {
     namespace = "io.github.goropai.chytanka"
-    compileSdk { version = release(37) { minorApiLevel = 1 } }
+    compileSdk { version = release(37) { minorApiLevel = 2 } }
     buildToolsVersion = "36.0.0"
     defaultConfig {
         applicationId = "io.github.goropai.chytanka"
@@ -58,6 +58,7 @@ dependencies {
     implementation(libs.mlkit.translate)
     implementation(libs.pdfbox.android)
     implementation(libs.tesseract)
+    implementation(libs.libarchive)
     implementation(libs.coil.compose)
     implementation(libs.coroutines.android)
     androidTestImplementation(libs.androidx.test.runner)

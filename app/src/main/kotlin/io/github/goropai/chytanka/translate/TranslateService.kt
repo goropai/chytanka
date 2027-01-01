@@ -225,7 +225,7 @@ class TranslateService : Service() {
         suspend fun save(c: Context, j: Job): File = withContext(Dispatchers.IO) {
             val result = File(c.app.jobDir(j.id), "result.epub")
             if (!result.exists()) throw IOException("Переклад ще не зібрано")
-            val src = File(j.bookPath); val base = if (src.isDirectory) src.name else src.name.substringBeforeLast('.').removeSuffix(".fb2")
+            val src = io.github.goropai.chytanka.core.convert.Archives.split(j.bookPath)?.let { (a, n) -> File(File(a).parentFile, n.substringAfterLast('/')) } ?: File(j.bookPath); val base = if (src.isDirectory) src.name else src.name.substringBeforeLast('.').removeSuffix(".fb2")
             val dir = src.parentFile?.takeIf { it.canWrite() } ?: File(android.os.Environment.getExternalStorageDirectory(), "Books").apply { mkdirs() }
             var out = File(dir, "$base [${j.target}].epub"); var n = 2
             while (out.exists()) out = File(dir, "$base [${j.target}] (${n++}).epub")

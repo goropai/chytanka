@@ -25,6 +25,11 @@ data class Book(
     /** Книга з багатьох файлів в одній теці: [path] вказує на теку. */
     val isFolder get() = format == FOLDER
     val kind get() = if (isFolder) "ТЕКА" else format.uppercase()
+    /** Архів, у якому лежить книга; null - звичайний файл. */
+    val archive: String? get() = io.github.goropai.chytanka.core.convert.Archives.split(path)?.first
+    /** Тека книги; для книги в архіві - тека самого архіву. */
+    val folder: String get() = (archive ?: path).substringBeforeLast('/', "")
+    val shownPath get() = archive?.let { it + " › " + path.substring(it.length + 2) } ?: path
     val stage get() = when { finished -> Stage.DONE; progress > 0 -> Stage.READING; else -> Stage.WANT }
     companion object { const val FOLDER = "folder" }
 }

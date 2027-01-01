@@ -15,6 +15,7 @@ import io.github.goropai.chytanka.core.book.EpubBook
 import io.github.goropai.chytanka.core.book.Place
 import io.github.goropai.chytanka.core.book.Relocator
 import io.github.goropai.chytanka.core.book.TitlePage
+import io.github.goropai.chytanka.core.convert.Archives
 import io.github.goropai.chytanka.core.convert.Converters
 import io.github.goropai.chytanka.core.convert.FolderBook
 import io.github.goropai.chytanka.core.translate.GeminiEngine
@@ -45,6 +46,39 @@ class Library(private val context: Context, private val dao: Books) {
     private val convertLock = Mutex()
     private val covers = File(context.filesDir, "covers").apply { mkdirs() }
     private val epubs = File(context.cacheDir, "epub").apply { mkdirs() }
+    private val unpacked = File(context.cacheDir, "archives").apply { mkdirs() }
+    private val archiveLock = Mutex()
+    /** Розпаковані лише задля обкладинки й назви: після перегляду файлів їх прибираємо. */
+    private val brief = java.util.Collections.synchronizedSet(HashSet<Long>())
+    /** Вміст архівів: перелік великого суцільного архіву вимагає розпакувати його весь, тож читаємо його раз. */
+    private val lists = context.getSharedPreferences("archives", Context.MODE_PRIVATE)
+
+    /** Книги в архіві. Непрочитаний архів теж запам'ятовуємо, доки він не зміниться. */
+    private suspend fun inArchive(f: File): List<Archives.Item> {
+        val stamp = "${f.length()}|${f.lastModified()}"
+        lists.getString(f.path, null)?.split('\n')?.let { l -> if (l[0] == stamp) return l.drop(1).mapNotNull { x -> x.split('|', limit = 3).takeIf { it.size == 3 }?.let { Archives.Item(it[2], it[0].toLong(), it[1] == "1") } } }
+        val books = try { Archives.books(runInterruptible(Dispatchers.IO) { ArchiveReader.list(f) }, formats).filter { '\n' !in it.name } } catch (e: IOException) { android.util.Log.w("Library", "Архів не прочитано", e); emptyList() }
+        lists.edit().putString(f.path, (listOf(stamp) + books.map { "${it.size}|${if (it.locked) 1 else 0}|${it.name}" }).joinToString("\n")).apply()
+        return books
+    }
+
+    private fun place(b: Book, name: String) = File(unpacked, "${b.id}-${b.size}-${b.modified}/${Archives.fileName(name)}")
+
+    /** Файл книги для читання. Книгу з архіву розпаковуємо в тимчасову теку; давно не відкривані звідти зникають. */
+    suspend fun file(b: Book): File { if (b.archive != null) brief.remove(b.id); return unpack(b, emptyList()) }
+
+    private suspend fun unpack(b: Book, more: List<Book>): File {
+        val (path, name) = Archives.split(b.path) ?: return File(b.path); val out = place(b, name)
+        archiveLock.withLock { withContext(Dispatchers.IO) {
+            if (out.exists()) { out.parentFile!!.setLastModified(System.currentTimeMillis()); return@withContext }
+            val all = listOf(b) + more; val mine = all.mapTo(HashSet()) { place(it, "").parentFile!!.name }
+            var total = all.sumOf { it.size }
+            unpacked.listFiles().orEmpty().sortedByDescending { it.lastModified() }.forEach { d -> if (d.name !in mine) { total += d.walk().filter { it.isFile }.sumOf { it.length() }; if (total > KEEP) d.deleteRecursively() } }
+            if (unpacked.usableSpace < all.sumOf { it.size } + 50_000_000) throw IOException("Замало вільного місця, щоб розпакувати книгу (${b.size / 1_000_000} МБ)")
+            runInterruptible { ArchiveReader.extract(File(path), all.associate { x -> Archives.split(x.path)!!.second.let { it to place(x, it) } }) }
+        } }
+        return out
+    }
 
     fun hasAccess() = if (Build.VERSION.SDK_INT >= 30) Environment.isExternalStorageManager()
         else context.checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) == android.content.pm.PackageManager.PERMISSION_GRANTED
@@ -58,25 +92,33 @@ class Library(private val context: Context, private val dao: Books) {
             withContext(Dispatchers.IO) {
                 try {
                     scanning.value = "Пошук файлів"
-                    val found = ArrayList<File>(); val folders = HashMap<File, List<File>>(); val audio = HashMap<File, MutableList<File>>()
+                    val found = ArrayList<File>(); val folders = HashMap<File, List<File>>(); val audio = HashMap<File, MutableList<File>>(); val archives = ArrayList<File>()
                     for (r in roots()) { val texts = ArrayList<File>(); r.walkTopDown().onEnter { d -> !d.name.startsWith(".") && !(d.name == "Android" && d.parentFile == r) && !File(d, ".nomedia").exists() || d == r }.forEach { f ->
                         currentCoroutineContext().ensureActive()
                         if (!f.isFile) return@forEach
                         val ext = Converters.formatOf(f.name); if (ext in formats) texts += f
                         when {
                             ext in audioFormats -> audio.getOrPut(f.parentFile!!) { ArrayList() } += f
-                            ext in formats && acceptable(f, ext) -> found += f
+                            ext in formats && Archives.enough(ext, f.length()) -> found += f
+                            Archives.isArchive(f.name) -> archives += f
                         }
                     }; folders += FolderBook.find(r, texts, standard.mapTo(hashSetOf(r)) { File(r, it) }) }
                     // Сторінки теки-книги окремими книгами не показуємо.
                     val inside = folders.values.flatten().mapTo(HashSet()) { it.path }; found.removeAll { it.path in inside }
+                    val packed = archives.flatMapIndexed { i, a -> currentCoroutineContext().ensureActive(); scanning.value = "Архіви: ${i + 1} з ${archives.size}"; inArchive(a).map { a to it } }
+                    (lists.all.keys - archives.mapTo(HashSet()) { it.path }).let { old -> if (old.isNotEmpty()) lists.edit().apply { old.forEach { remove(it) } }.apply() }
                     val known = dao.list().associateBy { it.path }
-                    val present = found.mapTo(HashSet()) { it.path }; folders.keys.forEach { present += it.path }
+                    val present = found.mapTo(HashSet()) { it.path }; packed.forEach { (a, i) -> present += Archives.join(a.path, i.name) }; folders.keys.forEach { present += it.path }
                     known.values.forEach { b -> val gone = b.path !in present && (b.isFolder || b.path in inside || !File(b.path).exists()); if (gone != b.missing) dao.missing(b.id, gone) }
                     for (f in found) {
                         val old = known[f.path]
                         if (old == null) dao.insert(Book(path = f.path, format = Converters.formatOf(f.name), size = f.length(), modified = f.lastModified(), added = System.currentTimeMillis(), title = f.name.substringBeforeLast('.')))
                         else if (old.size != f.length() || old.modified != f.lastModified()) dao.update(old.copy(size = f.length(), modified = f.lastModified(), scanned = false))
+                    }
+                    for ((a, i) in packed) {
+                        val path = Archives.join(a.path, i.name); val old = known[path]
+                        if (old == null) dao.insert(Book(path = path, format = Converters.formatOf(i.name), size = i.size, modified = a.lastModified(), added = System.currentTimeMillis(), title = i.name.substringAfterLast('/').substringBeforeLast('.')))
+                        else if (old.size != i.size || old.modified != a.lastModified()) dao.update(old.copy(size = i.size, modified = a.lastModified(), scanned = false, missing = false))
                     }
                     for ((dir, parts) in folders) {
                         val old = known[dir.path]; val (size, modified) = sum(parts)
@@ -85,8 +127,13 @@ class Library(private val context: Context, private val dao: Books) {
                     }
                     scanAudio(audio)
                     val fresh = dao.list().filter { !it.scanned && !it.missing }
-                    fresh.forEachIndexed { i, b -> currentCoroutineContext().ensureActive(); scanning.value = "Опис книг: ${i + 1} з ${fresh.size}"; describe(b) }
-                } finally { scanning.value = null }
+                    fresh.forEachIndexed { i, b -> currentCoroutineContext().ensureActive(); scanning.value = "Опис книг: ${i + 1} з ${fresh.size}"
+                        if (b.archive != null && !place(b, Archives.split(b.path)!!.second).exists()) {
+                            var sum = b.size; val more = fresh.drop(i + 1).filter { x -> x.archive == b.archive && (sum + x.size < BATCH).also { if (it) sum += x.size } }
+                            brief += b.id; more.forEach { brief += it.id }; try { unpack(b, more) } catch (e: IOException) { android.util.Log.w("Library", "Не розпаковано", e) }
+                        }
+                        describe(b) }
+                } finally { scanning.value = null; synchronized(brief) { brief.toList() }.forEach { id -> unpacked.listFiles { d -> d.name.startsWith("$id-") }?.forEach { it.deleteRecursively() } }; brief.clear() }
             }
         }
     }
@@ -95,12 +142,10 @@ class Library(private val context: Context, private val dao: Books) {
     private fun sum(parts: List<File>) = parts.sumOf { it.length() } to (parts.maxOfOrNull { it.lastModified() } ?: 0)
     private fun parts(dir: File) = FolderBook.find(dir.parentFile!!, dir.walkTopDown().onEnter { !it.name.startsWith(".") }.filter { it.isFile }.toList(), setOf(dir.parentFile!!))[dir] ?: throw IOException("У теці немає сторінок книги: ${dir.path}")
 
-    /** Дрібні службові .txt/.html/.md не вважаємо книгами. */
-    private fun acceptable(f: File, ext: String) = f.length() > when (ext) { "txt", "html", "htm", "md" -> 8_000L; else -> 200L }
-
     private suspend fun describe(b: Book) {
-        val f = File(b.path); val cover = File(covers, "${b.id}.jpg")
+        val cover = File(covers, "${b.id}.jpg")
         runCatching {
+            val f = unpack(b, emptyList())
             if (b.format == "pdf") {
                 pdfCover(f, cover)
                 val n = runCatching { pdfName(b) }.getOrElse { if (it is CancellationException) throw it; TitlePage.parse(f.nameWithoutExtension) }
@@ -109,7 +154,7 @@ class Library(private val context: Context, private val dao: Books) {
                 // Сотні сторінок збираємо лише під час відкриття, а не під час перегляду файлів.
                 val n = TitlePage.parse(f.name); dao.meta(b.id, n.title, n.authors.joinToString(", "), null, null, FolderBook.language(parts(f)), null, coverOf(b.id))
             } else if (b.format in setOf("txt", "html", "htm", "md", "docx", "rtf") && f.length() > 3_000_000) dao.meta(b.id, b.title, "", null, null, null, null, coverOf(b.id))
-            else EpubBook(epub(b)).use { e ->
+            else EpubBook(epubOf(b)).use { e ->
                 e.coverPath?.let { e.bytes(it) }?.let { saveCover(it, cover) }
                 val m = e.metadata
                 // Коли назви в книзі немає, перетворювач ставить туди ім'я файлу; тоді розбираємо його самі.
@@ -134,7 +179,7 @@ class Library(private val context: Context, private val dao: Books) {
 
     /** Назва й автори PDF: з розпізнаного тексту, текстового шару або обкладинки, а якщо їх там немає - з імені файлу. */
     private suspend fun pdfName(b: Book): BookName {
-        val f = File(b.path); val head = pdfHead(b); val store = OcrStore(context, b)
+        val f = unpack(b, emptyList()); val head = pdfHead(b); val store = OcrStore(context, b)
         val scans = if (store.stamp != null) store.head(8) else emptyMap()
         var pages = head.pages.mapIndexed { n, p -> scans[n] ?: p }
         val bare = pages.take(4).indices.filter { n -> pages[n].lines.sumOf { l -> l.text.count(Char::isLetter) } < 4 }
@@ -145,10 +190,10 @@ class Library(private val context: Context, private val dao: Books) {
         return TitlePage.find(pages, head.title, head.author, file)
     }
 
-    private suspend fun pdfHead(b: Book) = convertLock.withLock { runInterruptible(Dispatchers.IO) {
+    private suspend fun pdfHead(b: Book) = unpack(b, emptyList()).let { f -> convertLock.withLock { runInterruptible(Dispatchers.IO) {
         PDFBoxResourceLoader.init(context); val tmp = File(context.cacheDir, "pdf").apply { mkdirs() }
-        try { PdfExtract.head(File(b.path), tmp) } finally { tmp.listFiles()?.forEach { it.delete() } }
-    } }
+        try { PdfExtract.head(f, tmp) } finally { tmp.listFiles()?.forEach { it.delete() } }
+    } } }
 
     /** Усі формати книги [id], від найзручнішого. */
     suspend fun forms(id: Long): List<Book> = withContext(Dispatchers.Default) { val l = dao.list(); l.firstOrNull { it.id == id }?.let { b -> Title.of(l.filter { it.id == id || !it.trashed && !it.missing }).first { t -> t.forms.any { it.id == b.id } }.forms }.orEmpty() }
@@ -169,7 +214,7 @@ class Library(private val context: Context, private val dao: Books) {
 
     /** Питає модель: їй надсилаємо текст перших сторінок, а якщо тексту немає - знімок обкладинки. */
     suspend fun askName(id: Long, spec: String): BookName = withContext(Dispatchers.IO) {
-        val b = dao.get(id) ?: throw IOException("Книгу не знайдено"); val f = File(b.path); val engine = Engines.forSpec(context, spec, "low") ?: throw IOException("Не додано ключ API")
+        val b = dao.get(id) ?: throw IOException("Книгу не знайдено"); val f = file(b); val engine = Engines.forSpec(context, spec, "low") ?: throw IOException("Не додано ключ API")
         val text = if (b.format == "pdf") { val scans = OcrStore(context, b).let { if (it.stamp != null) it.head(8) else emptyMap() }
             pdfHead(b).pages.mapIndexed { n, p -> (scans[n] ?: p).lines.joinToString("\n") { it.text } }.joinToString("\n\n")
         } else EpubBook(epub(b)).use { e -> (0 until minOf(6, e.spine.size)).joinToString("\n\n") { n -> runCatching { org.jsoup.Jsoup.parse(e.bytes(e.spine[n].path)!!.decodeToString()).body().wholeText() }.getOrDefault("").take(2500) } }
@@ -236,13 +281,15 @@ class Library(private val context: Context, private val dao: Books) {
     }
 
     /** EPUB для читання: оригінал або результат перетворення з кешу. */
-    suspend fun epub(b: Book): File {
-        val f = File(b.path)
+    suspend fun epub(b: Book): File { brief.remove(b.id); return epubOf(b) }
+
+    private suspend fun epubOf(b: Book): File {
+        val f = unpack(b, emptyList())
         if (!f.exists()) throw IOException("Файл не знайдено: ${b.path}")
         if (b.format == "epub") return f
         val ocr = if (b.format == "pdf") OcrStore(context, b).stamp else null
         val parts = if (b.isFolder) withContext(Dispatchers.IO) { parts(f) } else emptyList()
-        val (size, modified) = if (b.isFolder) sum(parts) else f.length() to f.lastModified()
+        val (size, modified) = if (b.isFolder) sum(parts) else if (b.archive != null) b.size to b.modified else f.length() to f.lastModified()
         val out = File(epubs, "${b.id}-$size-$modified-v${if (b.isFolder) FOLDERS else CONVERTER}${ocr?.let { "-o$it" }.orEmpty()}.epub")
         return convertLock.withLock {
             if (!out.exists()) {
@@ -266,11 +313,11 @@ class Library(private val context: Context, private val dao: Books) {
     } catch (e: CancellationException) { throw e } catch (e: Exception) { android.util.Log.w("Library", "Місця не перенесено", e) } }
 
     /** Номери сторінок PDF без текстового шару та кількість усіх сторінок. */
-    suspend fun textless(b: Book): Pair<List<Int>, Int> = convertLock.withLock { runInterruptible(Dispatchers.IO) {
+    suspend fun textless(b: Book): Pair<List<Int>, Int> = file(b).let { f -> convertLock.withLock { runInterruptible(Dispatchers.IO) {
         PDFBoxResourceLoader.init(context); val tmp = File(context.cacheDir, "pdf").apply { mkdirs() }
-        try { PdfExtract.textless(File(b.path), tmp) { n, total -> if (Thread.interrupted()) throw InterruptedException(); converting.value = n.toFloat() / total } }
+        try { PdfExtract.textless(f, tmp) { n, total -> if (Thread.interrupted()) throw InterruptedException(); converting.value = n.toFloat() / total } }
         finally { converting.value = null; tmp.listFiles()?.forEach { it.delete() } }
-    } }
+    } } }
 
     private fun folder(f: File, parts: List<File>, out: File, b: Book) = try {
         FolderBook.convert(f, parts, b.title, b.author.split(", ").filter { it.isNotBlank() }, out) { n, total -> if (Thread.interrupted()) throw InterruptedException(); converting.value = n.toFloat() / total }
@@ -302,6 +349,8 @@ class Library(private val context: Context, private val dao: Books) {
     companion object {
         /** Збільшити після змін у перетворенні книг, щоб раніше перетворені було оновлено. */
         private const val CONVERTER = 5; private const val FOLDERS = 2
+        /** Скільки розпакованих книг тримати в кеші та скільки розпаковувати разом під час перегляду файлів. */
+        private const val KEEP = 600_000_000L; private const val BATCH = 200_000_000L
         val formats = Converters.textFormats + "pdf"
         val audioFormats = setOf("mp3", "m4a", "m4b", "ogg", "opus", "flac", "aac", "wav")
 

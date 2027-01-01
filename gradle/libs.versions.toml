@@ -17,6 +17,7 @@ mlkitTranslate = "17.0.3"
 pdfboxAndroid = "2.0.27.0"
 coil = "3.7.0"
 tesseract = "4.9.0"
+libarchive = "1.1.7"
 
 [libraries]
 androidx-core = { module = "androidx.core:core-ktx", version.ref = "coreKtx" }
@@ -34,6 +35,7 @@ media3-session = { module = "androidx.media3:media3-session", version.ref = "med
 mlkit-translate = { module = "com.google.mlkit:translate", version.ref = "mlkitTranslate" }
 pdfbox-android = { module = "com.tom-roush:pdfbox-android", version.ref = "pdfboxAndroid" }
 tesseract = { module = "cz.adaptech.tesseract4android:tesseract4android", version.ref = "tesseract" }
+libarchive = { module = "me.zhanghai.android.libarchive:library", version.ref = "libarchive" }
 coil-compose = { module = "io.coil-kt.coil3:coil-compose", version.ref = "coil" }
 coroutines-core = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-core", version.ref = "coroutines" }
 coroutines-android = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-android", version.ref = "coroutines" }
