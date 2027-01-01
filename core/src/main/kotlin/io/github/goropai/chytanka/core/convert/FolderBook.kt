@@ -18,7 +18,7 @@ import java.io.IOException
 object FolderBook {
     val formats = setOf("html", "htm", "xhtml", "docx", "md", "txt", "rtf")
     /** Окремі книги: коли в теці їх більшість, це добірка, а не одна книга. */
-    private val whole = setOf("epub", "fb2", "fb2.zip", "pdf", "mobi", "azw", "azw3", "prc")
+    private val whole = setOf("epub", "fb2", "fb2.zip", "pdf", "djvu", "djv", "mobi", "azw", "azw3", "prc")
     private val number = Regex("^(?:(?:урок|розділ|раздел|глава|частина|часть|модуль|крок|шаг|етап|этап|питання|вопрос|тема|лекці[яї]|лекция|тиждень|неделя|день|chapter|lesson|part|module|step|unit|section|lecture|week|day|question)[ _.-]*)?(\\d{1,3}(?:\\.\\d{1,3})*)(?!\\d)", RegexOption.IGNORE_CASE)
     private val opening = Regex("^(?:вступ|введение|передмова|предисловие|intro|preface|readme|index)", RegexOption.IGNORE_CASE)
 

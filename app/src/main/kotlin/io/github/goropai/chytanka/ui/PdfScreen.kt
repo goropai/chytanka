@@ -1,8 +1,6 @@
 package io.github.goropai.chytanka.ui
 
 import android.graphics.Bitmap
-import android.graphics.pdf.PdfRenderer
-import android.os.ParcelFileDescriptor
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -30,6 +28,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.goropai.chytanka.app
 import io.github.goropai.chytanka.data.Book
 import io.github.goropai.chytanka.data.ReaderTheme
+import io.github.goropai.chytanka.pdf.Pages
 import kotlin.math.roundToInt
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -37,23 +36,21 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
 
-/** PdfRenderer дозволяє відкрити лише одну сторінку одночасно, тому доступ послідовний. */
-private class PdfDoc(file: File) {
-    private val renderer = PdfRenderer(ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)); private val lock = Mutex(); private var closed = false
-    val count = renderer.pageCount
-    suspend fun ratio(): Float = lock.withLock { renderer.openPage(0).use { it.height.toFloat() / it.width } }
-    suspend fun render(page: Int, width: Int): Bitmap? = lock.withLock { if (closed) null else withContext(Dispatchers.IO) { renderer.openPage(page).use { p ->
-        val w = width.coerceAtMost(3000); val h = (w.toLong() * p.height / p.width).toInt().coerceIn(1, 6000)
-        Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { it.eraseColor(-1); p.render(it, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY) } } } }
-    suspend fun close() = lock.withLock { closed = true; renderer.close() }
+/** Сторінки малюємо по одній: вони великі, а закривати книгу можна лише між ними. */
+private class PageDoc(file: File) {
+    private val pages = Pages.open(file); private val lock = Mutex(); private var closed = false
+    val count = pages.count
+    suspend fun ratio(): Float = lock.withLock { pages.ratio(0) }
+    suspend fun render(page: Int, width: Int): Bitmap? = lock.withLock { if (closed) null else withContext(Dispatchers.IO) { val w = width.coerceAtMost(3000); pages.render(page) { x, y -> w to (w * y / x).toInt().coerceIn(1, 6000) } } }
+    suspend fun close() = lock.withLock { closed = true; pages.close() }
 }
 
 @Composable
 fun PdfScreen(id: Long, onClose: () -> Unit, texts: List<Book>, onFormat: (Book) -> Unit, onText: () -> Unit) {
     val context = LocalContext.current; val app = context.app; val scope = rememberCoroutineScope(); val s by app.prefs.flow.collectAsStateWithLifecycle()
-    var doc by remember { mutableStateOf<PdfDoc?>(null) }; var book by remember { mutableStateOf<Book?>(null) }; var error by remember { mutableStateOf<String?>(null) }; var ratio by remember { mutableFloatStateOf(1.4f) }; var menu by remember { mutableStateOf(false) }
+    var doc by remember { mutableStateOf<PageDoc?>(null) }; var book by remember { mutableStateOf<Book?>(null) }; var error by remember { mutableStateOf<String?>(null) }; var ratio by remember { mutableFloatStateOf(1.4f) }; var menu by remember { mutableStateOf(false) }
     var auto by remember { mutableStateOf(false) }; var running by remember { mutableStateOf(false) }
-    LaunchedEffect(id) { try { val b = app.dao.get(id)!!; val d = withContext(Dispatchers.IO) { PdfDoc(app.library.file(b)) }; ratio = d.ratio(); val share = app.library.shares.remove(id); book = if (share != null) b.copy(page = (share * d.count).roundToInt() - 1) else b; doc = d } catch (e: CancellationException) { throw e } catch (e: Exception) { error = "Не вдалося відкрити PDF: ${e.message}" } }
+    LaunchedEffect(id) { try { val b = app.dao.get(id)!!; val d = withContext(Dispatchers.IO) { PageDoc(app.library.file(b)) }; ratio = d.ratio(); val share = app.library.shares.remove(id); book = if (share != null) b.copy(page = (share * d.count).roundToInt() - 1) else b; doc = d } catch (e: CancellationException) { throw e } catch (e: Exception) { error = "Не вдалося відкрити книгу: ${e.message}" } }
     DisposableEffect(Unit) { onDispose { doc?.let { d -> app.scope.launch { d.close() } } } }
     BackHandler(menu) { menu = false }; BackHandler(auto) { auto = false; running = false }
     ReaderWindow(menu, if (running) s.copy(keepScreen = true) else s)
@@ -110,7 +107,7 @@ private fun recolor(t: ReaderTheme): ColorFilter? {
 }
 
 @Composable
-private fun PdfPage(d: PdfDoc, n: Int, width: Int, ratio: Float, theme: ReaderTheme) {
+private fun PdfPage(d: PageDoc, n: Int, width: Int, ratio: Float, theme: ReaderTheme) {
     val filter = remember(theme) { recolor(theme) }
     val bmp by produceState<Bitmap?>(null, n, width) { value = runCatching { d.render(n, width) }.getOrElse { if (it is CancellationException) throw it; null } }
     val b = bmp

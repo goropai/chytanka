@@ -40,7 +40,7 @@ fun TranslateBookDialog(b: Book, close: () -> Unit, settings: () -> Unit, starte
         withContext(Dispatchers.IO) { EpubBook(f).use { e -> var n = 0L; var sample = ""; for (i in e.spine.indices) { ensureActive(); val c = e.chapter(i); n += c.length; if (sample.length < 20_000) sample += c.blocks.joinToString(" ") }; if (source == null) source = guessLanguage(sample) ?: "en"; chars = n } }
     } catch (e: CancellationException) { throw e } catch (e: Exception) { error = e.message } }
     AlertDialog(close, title = { Text("Переклад книги") }, text = { Column(Modifier.verticalScroll(rememberScrollState())) {
-        Text(b.title, fontWeight = FontWeight.Medium); if (b.format == "pdf") Text("PDF буде перетворено на нову книгу EPUB з розділами й зображеннями.", style = MaterialTheme.typography.bodySmall)
+        Text(b.title, fontWeight = FontWeight.Medium); if (b.paged) Text("${b.kind} буде перетворено на нову книгу EPUB з розділами й зображеннями.", style = MaterialTheme.typography.bodySmall)
         Text("Мова оригіналу", Modifier.padding(top = 10.dp)); Choice(Prompts.languages.map { it.key to it.value.first }, source.orEmpty()) { source = it }
         Text("Перекласти на", Modifier.padding(top = 6.dp)); Choice(Prompts.languages.map { it.key to it.value.first }, target) { target = it }
         if (source == target) Text("Мова оригіналу й мова перекладу однакові.", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)

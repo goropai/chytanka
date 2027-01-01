@@ -5,7 +5,7 @@ import io.github.goropai.chytanka.core.convert.Editions
 import kotlin.test.*
 
 class ArchivesTest {
-    private val known = Converters.textFormats + "pdf"
+    private val known = Converters.textFormats + Converters.pagedFormats
     private fun books(vararg f: Pair<String, Long>) = Archives.books(f.map { Item(it.first, it.second) }, known).map { it.name }
 
     @Test fun paths() {

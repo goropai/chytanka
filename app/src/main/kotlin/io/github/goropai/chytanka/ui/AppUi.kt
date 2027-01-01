@@ -1,5 +1,8 @@
 package io.github.goropai.chytanka.ui
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.first
+import io.github.goropai.chytanka.core.convert.Archives
 import android.Manifest
 import android.content.Intent
 import android.net.Uri
@@ -100,7 +103,7 @@ fun AppUi(routes: Flow<Route>) {
                 is Route.Preview -> key(top) { ReaderScreen(0, top.job, { back() }, {}, null) }
                 is Route.Pdf -> key(top) {
                     val forms by produceState<List<Book>?>(null, top) { value = app.library.forms(top.id) }
-                    forms?.let { f -> PdfScreen(top.id, { back() }, f.filter { it.id != top.id && it.format != "pdf" }, { to -> app.scope.launch { app.library.carry(top.id, to.id); withContext(Dispatchers.Main) { stack[stack.lastIndex] = page(to) } } }) { stack[stack.lastIndex] = Route.Read(top.id) } }
+                    forms?.let { f -> PdfScreen(top.id, { back() }, f.filter { it.id != top.id && !it.paged }, { to -> app.scope.launch { app.library.carry(top.id, to.id); withContext(Dispatchers.Main) { stack[stack.lastIndex] = page(to) } } }) { stack[stack.lastIndex] = Route.Read(top.id) } }
                 }
             }
             val holder = androidx.compose.runtime.saveable.rememberSaveableStateHolder()
@@ -115,13 +118,13 @@ private fun BookGate(id: Long, back: () -> Unit, settings: () -> Unit, translati
     val app = LocalContext.current.app; var ask by remember { mutableStateOf(false) }
     val book by remember { app.dao.watch(id) }.collectAsStateWithLifecycle(null)
     val others by produceState(emptyList<Book>(), id) { value = app.library.forms(id).filter { it.id != id } }
-    ReaderScreen(id, 0, back, { ask = true }, if (book?.format == "pdf") { { app.scope.launch { app.dao.textMode(id, false) }; pages() } } else null, others.filter { book?.format != "pdf" || it.format != "pdf" }, { to -> app.scope.launch { app.library.carry(id, to.id); withContext(Dispatchers.Main) { format(to) } } }, recognize)
+    ReaderScreen(id, 0, back, { ask = true }, if (book?.paged == true) { { app.scope.launch { app.dao.textMode(id, false) }; pages() } } else null, others.filter { book?.paged != true || !it.paged }, { to -> app.scope.launch { app.library.carry(id, to.id); withContext(Dispatchers.Main) { format(to) } } }, recognize)
     if (ask) book?.let { TranslateBookDialog(it, { ask = false }, settings, translations) }
 }
 
-/** Вибраний формат: PDF завжди сторінками. */
-private fun page(b: Book): Route = if (b.format == "pdf") Route.Pdf(b.id) else Route.Read(b.id)
-private fun open(b: Book): Route = if (b.format == "pdf" && !b.textMode) Route.Pdf(b.id) else Route.Read(b.id)
+/** Вибраний формат: PDF і DjVu завжди сторінками. */
+private fun page(b: Book): Route = if (b.paged) Route.Pdf(b.id) else Route.Read(b.id)
+private fun open(b: Book): Route = if (b.paged && !b.textMode) Route.Pdf(b.id) else Route.Read(b.id)
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
@@ -144,16 +147,16 @@ private fun Home(jump: Section?, jumped: () -> Unit, go: (Route) -> Unit) {
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { access = app.library.hasAccess() }
     BackHandler(drawer.isOpen || group != null || query != null) { when { drawer.isOpen -> scope.launch { drawer.close() }; query != null -> query = null; else -> group = null } }
 
-    val all = every.orEmpty(); val titles = remember(all) { Title.of(all.filter { !it.trashed && !it.missing }) }; val binned = remember(all) { Title.of(all.filter { it.trashed }) }
+    val all = every.orEmpty(); val titles = remember(all) { Title.of(all.filter { !it.trashed && !it.missing }) }; val binned = remember(all) { Title.of(all.filter { it.trashed && !it.missing }) }
     val live = remember(titles) { titles.map { it.lead } }; val byLead = remember(titles, binned) { (binned + titles).associateBy { it.lead.id } }
     fun forms(b: Book) = byLead[b.id]?.forms ?: listOf(b)
     /** Відкрити книгу: у розділі «Формати» - саме в тому форматі, що вибрано. */
     fun enter(b: Book) {
-        val f = forms(b); val chosen = if (section == Section.FORMATS && group != null) f.firstOrNull { it.kind == group } else null; val text = f.firstOrNull { it.format != "pdf" }
+        val f = forms(b); val chosen = if (section == Section.FORMATS && group != null) f.firstOrNull { it.kind == group } else null; val text = f.firstOrNull { !it.paged }
         when {
             chosen != null && chosen.id != b.id -> scope.launch { app.library.carry(b.id, chosen.id); go(page(chosen)) }
-            // PDF читали перетвореним на текст, а тепер поруч є справжній текстовий файл.
-            b.format == "pdf" && b.textMode && text != null -> scope.launch { app.dao.textMode(b.id, false); if (chosen == null) app.library.carry(b.id, text.id); go(page(chosen ?: text)) }
+            // PDF чи DjVu читали перетвореним на текст, а тепер поруч є справжній текстовий файл.
+            b.paged && b.textMode && text != null -> scope.launch { app.dao.textMode(b.id, false); if (chosen == null) app.library.carry(b.id, text.id); go(page(chosen ?: text)) }
             else -> go(open(b))
         }
     }
@@ -216,7 +219,7 @@ private fun Home(jump: Section?, jumped: () -> Unit, go: (Route) -> Unit) {
                 }
                 when {
                     section == Section.AUDIO -> audio?.let { AudioList(it, query) { id -> go(Route.Player(id)) } }
-                    section == Section.QUOTES && query == null -> LazyColumn { if (quotes.isEmpty()) item { Empty("Тут з'являться виділені цитати") }; items(quotes, { it.id }) { q -> val b = all.firstOrNull { it.id == q.bookId }; QuoteRow(q, b?.title) { b?.let { scope.launch { app.dao.position(it.id, q.chapter, q.startBlock, q.startOffset, it.progress, System.currentTimeMillis()); if (it.format == "pdf") app.dao.textMode(it.id, true); go(Route.Read(it.id)) } } } } }
+                    section == Section.QUOTES && query == null -> LazyColumn { if (quotes.isEmpty()) item { Empty("Тут з'являться виділені цитати") }; items(quotes, { it.id }) { q -> val b = all.firstOrNull { it.id == q.bookId }; QuoteRow(q, b?.title) { b?.let { scope.launch { app.dao.position(it.id, q.chapter, q.startBlock, q.startOffset, it.progress, System.currentTimeMillis()); if (it.paged) app.dao.textMode(it.id, true); go(Route.Read(it.id)) } } } } }
                     grouped && group == null && query == null -> {
                         val gs = if (section == Section.SHELVES) shelves.map { sh -> sh.name to live.count { b -> links.any { l -> l.shelfId == sh.id && forms(b).any { it.id == l.bookId } } } } else live.flatMap { groups(it) }.groupingBy { it }.eachCount().toList().sortedWith { a, b -> Library.natural.compare(a.first, b.first) }
                         LazyColumn { if (gs.isEmpty()) item { Empty("Поки порожньо") }; items(gs) { (g, n) -> ListItem({ Text(if (section == Section.FOLDERS) File(g).name else g) }, Modifier.clickable { group = g }, leadingContent = { Icon(section.icon, null) }, supportingContent = if (section == Section.FOLDERS) { { Text(g, maxLines = 1, overflow = TextOverflow.StartEllipsis) } } else null,
@@ -267,10 +270,10 @@ private fun BookRow(b: Book, forms: List<Book>, open: () -> Unit, menu: () -> Un
 private fun BookSheet(b: Book, forms: List<Book>, shelves: List<Shelf>, links: List<ShelfBook>, close: () -> Unit, go: (Route) -> Unit) {
     val context = LocalContext.current; val app = context.app; val scope = rememberCoroutineScope(); var translate by remember { mutableStateOf(false) }; var confirm by remember { mutableStateOf(false) }
     var rename by remember { mutableStateOf(false) }; if (rename) { NameDialog(b, forms, close); return }
-    if (translate) { TranslateBookDialog(forms.firstOrNull { it.format != "pdf" } ?: b, close, { close(); go(Route.Settings) }, { close(); go(Route.Translations) }); return }
+    if (translate) { TranslateBookDialog(forms.firstOrNull { !it.paged } ?: b, close, { close(); go(Route.Settings) }, { close(); go(Route.Translations) }); return }
     val packs = forms.mapNotNull { it.archive }.distinct()
     if (confirm && packs.isNotEmpty()) { DeleteArchive(b, forms, packs, close); return }
-    if (confirm) { AlertDialog(close, title = { Text(if (forms.size > 1) "Видалити файли назавжди?" else "Видалити файл назавжди?") }, text = { Text("${b.title}\n\n${forms.joinToString("\n") { it.path }}") }, confirmButton = { TextButton({ app.scope.launch { forms.forEach { x -> if (File(x.path).delete() || !File(x.path).exists()) app.dao.delete(x.id) else android.widget.Toast.makeText(context, "Не вдалося видалити файл", android.widget.Toast.LENGTH_LONG).show() } }; close() }) { Text("Видалити") } }, dismissButton = { TextButton(close) { Text("Скасувати") } }); return }
+    if (confirm) { AlertDialog(close, title = { Text(if (forms.size > 1) "Видалити файли назавжди?" else "Видалити файл назавжди?") }, text = { Column(Modifier.verticalScroll(rememberScrollState())) { Text("${b.title}\n\n${forms.joinToString("\n") { it.path }}"); Losses(forms) } }, confirmButton = { TextButton({ app.scope.launch { forms.forEach { x -> if (File(x.path).delete() || !File(x.path).exists()) app.dao.delete(x.id) else android.widget.Toast.makeText(context, "Не вдалося видалити файл", android.widget.Toast.LENGTH_LONG).show() } }; close() }) { Text("Видалити") } }, dismissButton = { TextButton(close) { Text("Скасувати") } }); return }
     fun set(f: (Book) -> Book) { app.scope.launch { forms.forEach { x -> app.dao.get(x.id)?.let { app.dao.update(f(it)) } } } }
     ModalBottomSheet(close, sheetState = rememberModalBottomSheetState(true)) { Column(Modifier.verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
         Text(b.title, Modifier.padding(20.dp, 0.dp), style = MaterialTheme.typography.titleMedium); Text(forms.joinToString("\n") { it.shownPath }, Modifier.padding(20.dp, 4.dp), style = MaterialTheme.typography.bodySmall)
@@ -278,10 +281,10 @@ private fun BookSheet(b: Book, forms: List<Book>, shelves: List<Shelf>, links: L
         @Composable fun act(t: String, i: ImageVector, on: Boolean = false, f: () -> Unit) = ListItem({ Text(t) }, Modifier.clickable(onClick = f), leadingContent = { Icon(i, null, tint = if (on) MaterialTheme.colorScheme.primary else LocalContentColor.current) }, colors = ListItemDefaults.colors(containerColor = Color.Transparent), trailingContent = if (on) { { Icon(Icons.Default.Check, null) } } else null)
         if (b.trashed) { act("Відновити", Icons.Default.Restore) { set { it.copy(trashed = false) }; close() }; if (!b.isFolder) act(if (packs.isNotEmpty()) "Видалити архів назавжди" else if (forms.size > 1) "Видалити файли назавжди" else "Видалити файл назавжди", Icons.Default.DeleteForever) { confirm = true } } else {
             act("Перекласти", Icons.Default.Translate) { translate = true }
-            val text = forms.any { it.format != "pdf" }
-            if (forms.size > 1) forms.filter { it.id != b.id }.forEach { x -> act("Відкрити ${x.kind}", if (x.format == "pdf") Icons.Default.PictureAsPdf else Icons.AutoMirrored.Filled.Article) { scope.launch { app.library.carry(b.id, x.id); close(); go(page(x)) } } }
-            if (b.format == "pdf" && !text) act("Читати як текст", Icons.AutoMirrored.Filled.Article) { scope.launch { app.dao.textMode(b.id, true); close(); go(Route.Read(b.id)) } }
-            if (b.format == "pdf" && !text) act("Розпізнати текст", Icons.Default.DocumentScanner) { close(); go(Route.Ocr(b.id)) }
+            val text = forms.any { !it.paged }
+            if (forms.size > 1) forms.filter { it.id != b.id }.forEach { x -> act("Відкрити ${x.kind}", if (x.paged) Icons.Default.PictureAsPdf else Icons.AutoMirrored.Filled.Article) { scope.launch { app.library.carry(b.id, x.id); close(); go(page(x)) } } }
+            if (b.paged && !text) act("Читати як текст", Icons.AutoMirrored.Filled.Article) { scope.launch { app.dao.textMode(b.id, true); close(); go(Route.Read(b.id)) } }
+            if (b.paged && !text) act("Розпізнати текст", Icons.Default.DocumentScanner) { close(); go(Route.Ocr(b.id)) }
             act("Назва й автор", Icons.Default.Edit) { rename = true }
             act("Вибране", Icons.Default.Star, b.favorite) { set { it.copy(favorite = !it.favorite) } }
             act("Прочитано", Icons.Default.DoneAll, b.finished) { set { if (b.finished) it.copy(haveRead = false, progress = it.progress.coerceAtMost(.99f)) else it.copy(haveRead = true) } }
@@ -291,15 +294,30 @@ private fun BookSheet(b: Book, forms: List<Book>, shelves: List<Shelf>, links: L
     } }
 }
 
+/** Чого вже не повернути після видалення файлів: самих файлів, а також закладок і цитат. */
+@Composable
+private fun Losses(forms: List<Book>) {
+    val app = LocalContext.current.app
+    val marks by produceState(0 to 0, forms) { value = forms.sumOf { app.dao.bookmarks(it.id).first().size } to forms.sumOf { app.dao.quotes(it.id).first().size } }
+    val lost = listOfNotNull("прогрес читання", marks.first.takeIf { it > 0 }?.let { "закладки ($it)" }, marks.second.takeIf { it > 0 }?.let { "цитати ($it)" })
+    Text("Відновити буде неможливо. Разом із файлом " + (if (lost.size > 1) "зникнуть " else "зникне ") + lost.joinToString(", ") + ".", Modifier.padding(top = 12.dp), color = MaterialTheme.colorScheme.error)
+}
+
 /** Книгу з архіву окремо не видалити: зникає весь файл архіву, тому спершу показуємо, що ще в ньому є. */
 @Composable
 private fun DeleteArchive(b: Book, forms: List<Book>, packs: List<String>, close: () -> Unit) {
     val context = LocalContext.current; val app = context.app; var others by remember { mutableStateOf<List<Book>?>(null) }
     LaunchedEffect(b.id) { val mine = forms.map { it.id }; others = Title.of(app.dao.list().filter { it.archive in packs && !it.missing && it.id !in mine }).map { it.lead } }
+    /** Скільки в архіві файлів, крім книг бібліотеки; -1 - прочитати перелік не вдалося. */
+    val other by produceState<Int?>(null, b.id) { value = withContext(Dispatchers.IO) { runCatching { val books = app.dao.list().mapNotNullTo(HashSet()) { it.path.takeIf { _ -> it.archive in packs } }
+        packs.sumOf { a -> ArchiveReader.list(File(a)).count { Archives.join(a, it.name) !in books } } }.getOrElse { if (it is CancellationException) throw it; -1 } } }
     val rest = others ?: return
     AlertDialog(close, title = { Text("Видалити архів назавжди?") }, text = { Column(Modifier.verticalScroll(rememberScrollState())) {
         Text("${b.title}\n\n${(packs + forms.filter { it.archive == null }.map { it.path }).joinToString("\n")}")
-        if (rest.isNotEmpty()) Text("В архіві є й інші книги, вони теж зникнуть (${rest.size}):\n" + rest.take(5).joinToString("\n") { "• ${it.title}" } + (if (rest.size > 5) "\n…" else "") + "\n\nЩоб прибрати лише цю книгу, залиште її в кошику.", Modifier.padding(top = 12.dp))
+        if (rest.isNotEmpty()) Text("В архіві є й інші книги, вони теж зникнуть (${rest.size}):\n" + rest.take(5).joinToString("\n") { "• ${it.title}" } + (if (rest.size > 5) "\n…" else ""), Modifier.padding(top = 12.dp))
+        other?.let { if (it != 0) Text(if (it > 0) "Інших файлів в архіві: $it. Вони теж зникнуть." else "Не вдалося перевірити, які ще файли є в архіві. Вони теж зникнуть.", Modifier.padding(top = 12.dp)) }
+        if (rest.isNotEmpty() || (other ?: 0) != 0) Text("Щоб прибрати лише цю книгу, залиште її в кошику.", Modifier.padding(top = 12.dp))
+        Losses(forms)
     } }, confirmButton = { TextButton({ app.scope.launch {
         val gone = (packs + forms.filter { it.archive == null }.map { it.path }).filter { File(it).delete() || !File(it).exists() }.toSet()
         // Решту книг архіву лише позначаємо зниклими: якщо архів повернеться, їхні закладки й місце читання будуть на місці.

@@ -41,7 +41,7 @@ fun OcrScreen(id: Long, back: () -> Unit, read: () -> Unit, settings: () -> Unit
     // Служба може зупинитися ще до першої сторінки, наприклад без інтернету: тоді причину видно лише у файлі завдання.
     LaunchedEffect(starting) { while (starting) { delay(1500); val b = book ?: continue; val j = withContext(Dispatchers.IO) { OcrStore(context, b).job }; if (j == null || j.done || j.message != null) { job = j; starting = false } } }
     val setup = loaded && (job == null || again)
-    LaunchedEffect(setup) { if (setup && pages == null) try { pages = app.library.textless(book!!) } catch (e: CancellationException) { throw e } catch (e: Exception) { error = "Не вдалося прочитати PDF: ${e.message}" } }
+    LaunchedEffect(setup) { if (setup && pages == null) try { pages = app.library.textless(book!!) } catch (e: CancellationException) { throw e } catch (e: Exception) { error = "Не вдалося прочитати книгу: ${e.message}" } }
     val engines = remember { listOf(OcrRunner.DEVICE) + Engines.available(context).filter { it.startsWith("gemini") } }
     var engine by remember(job?.engine) { mutableStateOf(job?.engine?.takeIf { it in engines } ?: OcrRunner.DEVICE) }
     var language by remember(book, job) { mutableStateOf(job?.language ?: book?.let { languageOf(it, s.target) }.orEmpty()) }; var english by remember(job) { mutableStateOf(job?.english ?: true) }
@@ -69,7 +69,7 @@ fun OcrScreen(id: Long, back: () -> Unit, read: () -> Unit, settings: () -> Unit
         job = OcrStore(context, b).job; again = false; OcrService.start(context, id)
     } }
 
-    if (remove) AlertDialog({ remove = false }, title = { Text("Видалити розпізнаний текст?") }, text = { Text("Файл PDF і закладки залишаться. Щоб знову читати книгу як текст, її треба буде розпізнати ще раз.") },
+    if (remove) AlertDialog({ remove = false }, title = { Text("Видалити розпізнаний текст?") }, text = { Text("Файл книги й закладки залишаться. Щоб знову читати книгу як текст, її треба буде розпізнати ще раз.") },
         confirmButton = { TextButton({ remove = false; scope.launch { book?.let { b -> withContext(Dispatchers.IO) { OcrStore(context, b).clear() }; app.dao.textMode(id, false) }; again = false; ready = 0; job = null } }) { Text("Видалити") } },
         dismissButton = { TextButton({ remove = false }) { Text("Скасувати") } })
 
@@ -89,7 +89,7 @@ fun OcrScreen(id: Long, back: () -> Unit, read: () -> Unit, settings: () -> Unit
                     if (p == null) { Text("Шукаю сторінки без тексту" + (checking?.let { ": ${(it * 100).toInt()}%" } ?: ""), Modifier.padding(top = 16.dp)); LinearProgressIndicator({ checking ?: 0f }, Modifier.fillMaxWidth().padding(vertical = 12.dp)) }
                     else if (p.first.isEmpty()) Text("Ця книга вже має текст на всіх сторінках, розпізнавати нічого.", Modifier.padding(top = 16.dp))
                     else {
-                        Text("Сторінок без тексту: ${p.first.size} з ${p.second}. Текст, заголовки й зображення з них стануть книгою, яку можна читати, слухати, шукати в ній і перекладати. Сам файл PDF не зміниться.", Modifier.padding(top = 12.dp))
+                        Text("Сторінок без тексту: ${p.first.size} з ${p.second}. Текст, заголовки й зображення з них стануть книгою, яку можна читати, слухати, шукати в ній і перекладати. Сам файл книги не зміниться.", Modifier.padding(top = 12.dp))
                         choices(p.first.size)
                         Row(Modifier.padding(top = 16.dp), Arrangement.spacedBy(8.dp)) { Button({ launch(true) }, enabled = language.isNotEmpty()) { Text("Розпізнати") }; if (again) TextButton({ again = false }) { Text("Скасувати") } }
                         if (again) Text("Попередній результат буде замінено.", style = MaterialTheme.typography.bodySmall)
@@ -98,7 +98,7 @@ fun OcrScreen(id: Long, back: () -> Unit, read: () -> Unit, settings: () -> Unit
                 j!!.done -> {
                     Text("Готово: розпізнано сторінок ${j.pages.size}.", Modifier.padding(top = 16.dp))
                     if (j.replaced > 0) Text("Сторінок, які ШІ відмовився читати й розпізнав сам телефон: ${j.replaced}.", style = MaterialTheme.typography.bodySmall)
-                    Text("Розпізнавання може помилятися. Оригінал завжди доступний у режимі сторінок PDF.", Modifier.padding(top = 6.dp), style = MaterialTheme.typography.bodySmall)
+                    Text("Розпізнавання може помилятися. Оригінал завжди доступний у режимі сторінок.", Modifier.padding(top = 6.dp), style = MaterialTheme.typography.bodySmall)
                     Row(Modifier.padding(top = 16.dp), Arrangement.spacedBy(8.dp)) { Button({ scope.launch { app.dao.textMode(id, true); read() } }) { Text("Читати") }; OutlinedButton({ again = true }) { Text("Розпізнати наново") } }
                     TextButton({ remove = true }, Modifier.padding(top = 4.dp)) { Text("Видалити розпізнаний текст") }
                 }

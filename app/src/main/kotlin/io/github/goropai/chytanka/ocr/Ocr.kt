@@ -8,10 +8,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
-import android.graphics.pdf.PdfRenderer
 import android.os.Build
 import android.os.IBinder
-import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import com.googlecode.tesseract.android.TessBaseAPI
 import com.googlecode.tesseract.android.TessBaseAPI.PageIteratorLevel.RIL_TEXTLINE
@@ -23,6 +21,7 @@ import io.github.goropai.chytanka.app
 import io.github.goropai.chytanka.core.convert.*
 import io.github.goropai.chytanka.core.translate.*
 import io.github.goropai.chytanka.data.Book
+import io.github.goropai.chytanka.pdf.Pages
 import io.github.goropai.chytanka.translate.Engines
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
@@ -118,20 +117,21 @@ object OcrHead {
         try {
             if (!tess.init(c.filesDir.path, names, TessBaseAPI.OEM_LSTM_ONLY)) return@withContext emptyMap()
             tess.setPageSegMode(TessBaseAPI.PageSegMode.PSM_AUTO)
-            ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { fd -> PdfRenderer(fd).use { pdf -> pages.filter { it < pdf.pageCount }.associateWith { n ->
+            Pages.open(file).use { pdf -> pages.filter { it < pdf.count }.associateWith { n ->
                 ensureActive(); val shot = shoot(pdf, n)
                 try { PdfPageText(ScanLayout.plain(words(tess, shot.luma(), shot.bitmap.width, shot.bitmap.height, shot.scale * 72), shot.scale * 72), emptyList(), shot.width, shot.height) } finally { shot.bitmap.recycle() }
-            } } }
+            } }
         } finally { tess.recycle() }
     } }
-    fun cover(file: File): ByteArray = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { fd -> PdfRenderer(fd).use { pdf -> val s = shoot(pdf, 0); try { s.jpeg(null, 1400) } finally { s.bitmap.recycle() } } }
+    fun cover(file: File): ByteArray = Pages.open(file).use { pdf -> val s = shoot(pdf, 0); try { s.jpeg(null, 1400) } finally { s.bitmap.recycle() } }
 }
 
-private fun shoot(pdf: PdfRenderer, n: Int) = pdf.openPage(n).use { p ->
+internal fun shoot(pdf: Pages, n: Int): Shot {
     // 300 точок на дюйм; у деяких сканах розмір сторінки записано в пікселях, тому довший бік обмежуємо.
-    val long = max(p.width, p.height).toFloat(); val points = if (long > 1300) 842f else long; val side = min(3300f, points / 72 * 300)
-    val b = Bitmap.createBitmap(max(1, (p.width / long * side).toInt()), max(1, (p.height / long * side).toInt()), Bitmap.Config.ARGB_8888); b.eraseColor(-1)
-    p.render(b, null, null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT); Shot(b, side / points)
+    var scale = 1f
+    val b = pdf.render(n, true) { w, h -> val long = max(w, h); val points = if (long > 1300) 842f else long; val side = min(3300f, points / 72 * 300); scale = side / points
+        max(1, (w / long * side).toInt()) to max(1, (h / long * side).toInt()) }
+    return Shot(b, scale)
 }
 
 private fun words(t: TessBaseAPI, luma: ByteArray, w: Int, h: Int, dpi: Float): List<List<ScanWord>> {
@@ -145,7 +145,7 @@ private fun words(t: TessBaseAPI, luma: ByteArray, w: Int, h: Int, dpi: Float): 
 }
 
 /** Сторінка у вигляді знімка: [scale] - пікселів на пункт, пункти зведено до розміру звичайного аркуша. */
-private class Shot(val bitmap: Bitmap, val scale: Float) {
+internal class Shot(val bitmap: Bitmap, val scale: Float) {
     val width = bitmap.width / scale; val height = bitmap.height / scale
     fun luma(): ByteArray {
         val w = bitmap.width; val out = ByteArray(w * bitmap.height); val row = IntArray(w)
@@ -175,14 +175,14 @@ class OcrRunner(private val c: Context, private val store: OcrStore, private val
         val workers = if (ai == null) deviceWorkers() else ai.parallelism
         try {
             if (device) tools(job, workers)
-            ParcelFileDescriptor.open(c.app.library.file(store.book), ParcelFileDescriptor.MODE_READ_ONLY).use { fd -> PdfRenderer(fd).use { pdf ->
+            Pages.open(c.app.library.file(store.book)).use { pdf ->
                 val queue = Channel<Int>(Channel.UNLIMITED); todo.forEach { queue.trySend(it) }; queue.close(); val one = Mutex()
                 coroutineScope { repeat(workers) { launch(Dispatchers.Default) { for (n in queue) {
                     val shot = one.withLock { shoot(pdf, n) }
                     try { store.save(n, if (ai == null) onDevice(job, n, shot) else byModel(ai, job, n, shot)) } finally { shot.bitmap.recycle() }
                     onProgress(null)
                 } } } }
-            } }
+            }
             store.job = store.job!!.copy(done = true, message = null)
         } finally { withContext(NonCancellable) { made.forEach { it.recycle() } } }
     }

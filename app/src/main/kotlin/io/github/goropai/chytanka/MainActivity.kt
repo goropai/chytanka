@@ -58,12 +58,12 @@ class MainActivity : ComponentActivity() {
             val name = contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { if (it.moveToFirst()) it.getString(0) else null } ?: "Книга"
             val safe = name.replace(Regex("[\\\\/:*?\"<>|\\u0000-\\u001F]"), "_").takeLast(150)
             val type = contentResolver.getType(uri).orEmpty()
-            val full = if (Converters.formatOf(safe) in Library.formats) safe else safe + when { "epub" in type -> ".epub"; "pdf" in type -> ".pdf"; "fictionbook" in type -> ".fb2"; "mobi" in type -> ".mobi"; "word" in type -> ".docx"; "rtf" in type -> ".rtf"; else -> ".txt" }
+            val full = if (Converters.formatOf(safe) in Library.formats) safe else safe + when { "epub" in type -> ".epub"; "pdf" in type -> ".pdf"; "djvu" in type -> ".djvu"; "fictionbook" in type -> ".fb2"; "mobi" in type -> ".mobi"; "word" in type -> ".docx"; "rtf" in type -> ".rtf"; else -> ".txt" }
             val out = File(File(filesDir, "imported").apply { mkdirs() }, full)
             contentResolver.openInputStream(uri)!!.use { i -> out.outputStream().use { i.copyTo(it) } }
             app.library.add(out)
         } }.getOrNull()
-        if (book != null) routes.emit(if (book.format == "pdf") Route.Pdf(book.id) else Route.Read(book.id)) else android.widget.Toast.makeText(this@MainActivity, "Не вдалося відкрити файл", android.widget.Toast.LENGTH_LONG).show()
+        if (book != null) routes.emit(if (book.paged) Route.Pdf(book.id) else Route.Read(book.id)) else android.widget.Toast.makeText(this@MainActivity, "Не вдалося відкрити файл", android.widget.Toast.LENGTH_LONG).show()
     }
 
     override fun dispatchKeyEvent(e: KeyEvent): Boolean {

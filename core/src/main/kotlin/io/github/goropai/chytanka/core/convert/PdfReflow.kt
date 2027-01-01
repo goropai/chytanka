@@ -15,7 +15,7 @@ class PdfImage(val data: ByteArray, val y: Float)
 class PdfBlock(val type: String, val html: String, val level: Int, val open: Boolean, val data: ByteArray?)
 class PdfPageText(val lines: List<PdfLine>, val images: List<PdfImage>, val width: Float, val height: Float, val blocks: List<PdfBlock>? = null)
 /** Сторінки - лише зображення: спершу їх треба розпізнати. */
-class NoTextLayer : IOException("У PDF немає текстового шару: це скановані сторінки. Спершу розпізнайте текст: меню книги → «Розпізнати текст».")
+class NoTextLayer : IOException("У книзі немає текстового шару: це скановані сторінки. Спершу розпізнайте текст: меню книги → «Розпізнати текст».")
 /** Пункт закладок PDF: назва, номер сторінки з нуля, рівень і, якщо відомо, відстань від верху сторінки. */
 class PdfOutline(val title: String, val page: Int, val depth: Int, val y: Float? = null)
 

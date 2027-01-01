@@ -15,7 +15,7 @@ data class Book(
     val opened: Long = 0, val progress: Float = 0f, val chapter: Int = 0, val block: Int = 0, val offset: Int = 0,
     val favorite: Boolean = false, val toRead: Boolean = false, val haveRead: Boolean = false,
     val missing: Boolean = false, val trashed: Boolean = false, val scanned: Boolean = false,
-    /** Для PDF: сторінка оригіналу та чи відкрито книгу в режимі тексту. */
+    /** Для PDF і DjVu: сторінка оригіналу та чи відкрито книгу в режимі тексту. */
     val page: Int = 0, val textMode: Boolean = false,
     /** Назву й авторів вказав користувач: перегляд файлів їх більше не змінює. */
     @ColumnInfo(defaultValue = "0") val named: Boolean = false,
@@ -24,7 +24,9 @@ data class Book(
     val finished get() = haveRead || progress >= .995f
     /** Книга з багатьох файлів в одній теці: [path] вказує на теку. */
     val isFolder get() = format == FOLDER
-    val kind get() = if (isFolder) "ТЕКА" else format.uppercase()
+    val kind get() = if (isFolder) "ТЕКА" else if (format == "djv") "DJVU" else format.uppercase()
+    /** Сталі сторінки: PDF або DjVu. */
+    val paged get() = format in io.github.goropai.chytanka.core.convert.Converters.pagedFormats
     /** Архів, у якому лежить книга; null - звичайний файл. */
     val archive: String? get() = io.github.goropai.chytanka.core.convert.Archives.split(path)?.first
     /** Тека книги; для книги в архіві - тека самого архіву. */

@@ -3,11 +3,9 @@ package io.github.goropai.chytanka.data
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.pdf.PdfRenderer
 import android.media.MediaMetadataRetriever
 import android.os.Build
 import android.os.Environment
-import android.os.ParcelFileDescriptor
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import io.github.goropai.chytanka.app
 import io.github.goropai.chytanka.core.book.BookName
@@ -23,7 +21,9 @@ import io.github.goropai.chytanka.core.translate.NameFinder
 import io.github.goropai.chytanka.ocr.OcrHead
 import io.github.goropai.chytanka.ocr.OcrStore
 import io.github.goropai.chytanka.translate.Engines
+import io.github.goropai.chytanka.djvu.DjvuExtract
 import io.github.goropai.chytanka.pdf.PdfExtract
+import io.github.goropai.chytanka.pdf.Pages
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -40,7 +40,7 @@ import java.io.IOException
 
 class Library(private val context: Context, private val dao: Books) {
     val scanning = MutableStateFlow<String?>(null)
-    /** Перебіг перетворення PDF на текст: 0..1 або null. */
+    /** Перебіг перетворення сторінок на текст: 0..1 або null. */
     val converting = MutableStateFlow<Float?>(null)
     private val scanLock = Mutex()
     private val convertLock = Mutex()
@@ -146,8 +146,8 @@ class Library(private val context: Context, private val dao: Books) {
         val cover = File(covers, "${b.id}.jpg")
         runCatching {
             val f = unpack(b, emptyList())
-            if (b.format == "pdf") {
-                pdfCover(f, cover)
+            if (b.paged) {
+                pageCover(f, cover)
                 val n = runCatching { pdfName(b) }.getOrElse { if (it is CancellationException) throw it; TitlePage.parse(f.nameWithoutExtension) }
                 dao.meta(b.id, n.title, n.authors.joinToString(", "), null, null, b.language, null, coverOf(b.id))
             } else if (b.isFolder) {
@@ -177,7 +177,7 @@ class Library(private val context: Context, private val dao: Books) {
         old.forEach { it.delete() }; dao.cover(id, coverOf(id))
     }
 
-    /** Назва й автори PDF: з розпізнаного тексту, текстового шару або обкладинки, а якщо їх там немає - з імені файлу. */
+    /** Назва й автори PDF чи DjVu: з розпізнаного тексту, текстового шару або обкладинки, а якщо їх там немає - з імені файлу. */
     private suspend fun pdfName(b: Book): BookName {
         val f = unpack(b, emptyList()); val head = pdfHead(b); val store = OcrStore(context, b)
         val scans = if (store.stamp != null) store.head(8) else emptyMap()
@@ -191,6 +191,7 @@ class Library(private val context: Context, private val dao: Books) {
     }
 
     private suspend fun pdfHead(b: Book) = unpack(b, emptyList()).let { f -> convertLock.withLock { runInterruptible(Dispatchers.IO) {
+        if (b.format != "pdf") return@runInterruptible DjvuExtract.head(f)
         PDFBoxResourceLoader.init(context); val tmp = File(context.cacheDir, "pdf").apply { mkdirs() }
         try { PdfExtract.head(f, tmp) } finally { tmp.listFiles()?.forEach { it.delete() } }
     } } }
@@ -215,11 +216,11 @@ class Library(private val context: Context, private val dao: Books) {
     /** Питає модель: їй надсилаємо текст перших сторінок, а якщо тексту немає - знімок обкладинки. */
     suspend fun askName(id: Long, spec: String): BookName = withContext(Dispatchers.IO) {
         val b = dao.get(id) ?: throw IOException("Книгу не знайдено"); val f = file(b); val engine = Engines.forSpec(context, spec, "low") ?: throw IOException("Не додано ключ API")
-        val text = if (b.format == "pdf") { val scans = OcrStore(context, b).let { if (it.stamp != null) it.head(8) else emptyMap() }
+        val text = if (b.paged) { val scans = OcrStore(context, b).let { if (it.stamp != null) it.head(8) else emptyMap() }
             pdfHead(b).pages.mapIndexed { n, p -> (scans[n] ?: p).lines.joinToString("\n") { it.text } }.joinToString("\n\n")
         } else EpubBook(epub(b)).use { e -> (0 until minOf(6, e.spine.size)).joinToString("\n\n") { n -> runCatching { org.jsoup.Jsoup.parse(e.bytes(e.spine[n].path)!!.decodeToString()).body().wholeText() }.getOrDefault("").take(2500) } }
         val request = NameFinder.request(f.nameWithoutExtension, text, b.title, b.author)
-        val reply = if (text.count(Char::isLetter) < 40 && b.format == "pdf" && engine is GeminiEngine) engine.look(NameFinder.system, request, OcrHead.cover(f), NameFinder.schema) else engine.complete(NameFinder.system, request, NameFinder.schema)
+        val reply = if (text.count(Char::isLetter) < 40 && b.paged && engine is GeminiEngine) engine.look(NameFinder.system, request, OcrHead.cover(f), NameFinder.schema) else engine.complete(NameFinder.system, request, NameFinder.schema)
         NameFinder.parse(reply.json)
     }
 
@@ -232,12 +233,9 @@ class Library(private val context: Context, private val dao: Books) {
         to.outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 85, it) }; bmp.recycle()
     }
 
-    private fun pdfCover(f: File, to: File) = ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY).use { fd ->
-        PdfRenderer(fd).use { r -> r.openPage(0).use { p ->
-            val bmp = Bitmap.createBitmap(400, (400f * p.height / p.width).toInt().coerceIn(1, 1200), Bitmap.Config.ARGB_8888); bmp.eraseColor(-1)
-            p.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-            to.outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 85, it) }; bmp.recycle()
-        } }
+    private fun pageCover(f: File, to: File) = Pages.open(f).use { p ->
+        val bmp = p.render(0) { w, h -> 400 to (400f * h / w).toInt().coerceIn(1, 1200) }
+        to.outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 85, it) }; bmp.recycle()
     }
 
     private val audioBookDir = Regex("audio ?-?_?books?|аудіо ?-?книг|аудио ?-?книг")
@@ -287,13 +285,13 @@ class Library(private val context: Context, private val dao: Books) {
         val f = unpack(b, emptyList())
         if (!f.exists()) throw IOException("Файл не знайдено: ${b.path}")
         if (b.format == "epub") return f
-        val ocr = if (b.format == "pdf") OcrStore(context, b).stamp else null
+        val ocr = if (b.paged) OcrStore(context, b).stamp else null
         val parts = if (b.isFolder) withContext(Dispatchers.IO) { parts(f) } else emptyList()
         val (size, modified) = if (b.isFolder) sum(parts) else if (b.archive != null) b.size to b.modified else f.length() to f.lastModified()
         val out = File(epubs, "${b.id}-$size-$modified-v${if (b.isFolder) FOLDERS else CONVERTER}${ocr?.let { "-o$it" }.orEmpty()}.epub")
         return convertLock.withLock {
             if (!out.exists()) {
-                runInterruptible(Dispatchers.IO) { if (b.format == "pdf") pdf(f, out, b) else if (b.isFolder) folder(f, parts, out, b) else Converters.toEpub(f, out) }
+                runInterruptible(Dispatchers.IO) { if (b.paged) pdf(f, out, b) else if (b.isFolder) folder(f, parts, out, b) else Converters.toEpub(f, out) }
                 val old = epubs.listFiles()?.filter { it.name.startsWith("${b.id}-") && it != out }.orEmpty()
                 old.maxByOrNull { it.lastModified() }?.let { relocate(b.id, it, out) }
                 old.forEach { it.delete() }
@@ -312,10 +310,10 @@ class Library(private val context: Context, private val dao: Books) {
         } }
     } catch (e: CancellationException) { throw e } catch (e: Exception) { android.util.Log.w("Library", "Місця не перенесено", e) } }
 
-    /** Номери сторінок PDF без текстового шару та кількість усіх сторінок. */
+    /** Номери сторінок без текстового шару та кількість усіх сторінок. */
     suspend fun textless(b: Book): Pair<List<Int>, Int> = file(b).let { f -> convertLock.withLock { runInterruptible(Dispatchers.IO) {
         PDFBoxResourceLoader.init(context); val tmp = File(context.cacheDir, "pdf").apply { mkdirs() }
-        try { PdfExtract.textless(f, tmp) { n, total -> if (Thread.interrupted()) throw InterruptedException(); converting.value = n.toFloat() / total } }
+        try { if (b.format == "pdf") PdfExtract.textless(f, tmp, ::converted) else DjvuExtract.textless(f, ::converted) }
         finally { converting.value = null; tmp.listFiles()?.forEach { it.delete() } }
     } } }
 
@@ -323,11 +321,14 @@ class Library(private val context: Context, private val dao: Books) {
         FolderBook.convert(f, parts, b.title, b.author.split(", ").filter { it.isNotBlank() }, out) { n, total -> if (Thread.interrupted()) throw InterruptedException(); converting.value = n.toFloat() / total }
     } finally { converting.value = null }
 
+    private fun converted(n: Int, total: Int) { if (Thread.interrupted()) throw InterruptedException(); converting.value = n.toFloat() / total }
+
     private fun pdf(f: File, out: File, b: Book) {
         PDFBoxResourceLoader.init(context)
         val tmp = File(context.cacheDir, "pdf").apply { mkdirs() }; val part = File(out.path + ".part")
+        val scans = OcrStore(context, b).let { if (it.stamp != null) it.pages() else emptyMap() }; val name = b.title to b.author.split(", ").filter { it.isNotBlank() }
         try {
-            PdfExtract.toEpub(f, part, tmp, { img ->
+            if (b.format != "pdf") DjvuExtract.toEpub(f, part, scans, name, ::converted) else PdfExtract.toEpub(f, part, tmp, { img ->
                 runCatching {
                     val o = ByteArrayOutputStream()
                     val scale = maxOf(1, maxOf(img.width, img.height) / 1600)
@@ -335,7 +336,7 @@ class Library(private val context: Context, private val dao: Books) {
                     if (img.suffix == "jpg") bmp.compress(Bitmap.CompressFormat.JPEG, 88, o) else bmp.compress(Bitmap.CompressFormat.PNG, 100, o)
                     bmp.recycle(); o.toByteArray()
                 }.getOrNull()
-            }, OcrStore(context, b).let { if (it.stamp != null) it.pages() else emptyMap() }, b.title to b.author.split(", ").filter { it.isNotBlank() }) { n, total -> if (Thread.interrupted()) throw InterruptedException(); converting.value = n.toFloat() / total }
+            }, scans, name, ::converted)
             part.renameTo(out)
         } finally { converting.value = null; part.delete(); tmp.listFiles()?.forEach { it.delete() } }
     }
@@ -351,7 +352,7 @@ class Library(private val context: Context, private val dao: Books) {
         private const val CONVERTER = 5; private const val FOLDERS = 2
         /** Скільки розпакованих книг тримати в кеші та скільки розпаковувати разом під час перегляду файлів. */
         private const val KEEP = 600_000_000L; private const val BATCH = 200_000_000L
-        val formats = Converters.textFormats + "pdf"
+        val formats = Converters.textFormats + Converters.pagedFormats
         val audioFormats = setOf("mp3", "m4a", "m4b", "ogg", "opus", "flac", "aac", "wav")
 
         /** Природний порядок: «2» перед «10». */

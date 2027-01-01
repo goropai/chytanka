@@ -20,9 +20,12 @@ import java.nio.ByteBuffer
 import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
 
-/** Зводить текстові формати до EPUB. PDF обробляється окремо, бо потребує платформного парсера. */
+/** Зводить текстові формати до EPUB. PDF і DjVu обробляються окремо, бо потребують платформних засобів. */
 object Converters {
     val textFormats = setOf("epub", "fb2", "fb2.zip", "docx", "html", "htm", "xhtml", "txt", "md", "rtf", "mobi", "azw", "azw3", "prc")
+
+    /** Формати зі сталими сторінками: їх показуємо сторінками або перетворюємо на текст. */
+    val pagedFormats = setOf("pdf", "djvu", "djv")
 
     fun formatOf(name: String): String {
         val n = name.lowercase()

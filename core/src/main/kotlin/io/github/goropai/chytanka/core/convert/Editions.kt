@@ -10,8 +10,8 @@ object Editions {
         return path.substringBeforeLast('/', "") + "/" + base.lowercase()
     }
 
-    /** Що менше, то зручніший формат для читання; сторінки PDF - останні. */
-    fun rank(format: String) = order.indexOf(format).let { if (it >= 0) it else if (format == "pdf") order.size + 1 else order.size }
+    /** Що менше, то зручніший формат для читання; сторінки PDF і DjVu - останні. */
+    fun rank(format: String) = order.indexOf(format).let { if (it >= 0) it else if (format == "pdf") order.size + 1 else if (format in Converters.pagedFormats) order.size + 2 else order.size }
 
     /** Групи в порядку першої появи, усередині - від найзручнішого формату. */
     fun <T> group(items: List<T>, path: (T) -> String, format: (T) -> String): List<List<T>> =

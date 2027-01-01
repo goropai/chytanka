@@ -9,5 +9,6 @@ class EditionsTest {
         assertEquals(listOf(3, 1, 1, 1), groups.map { it.size })
         assertEquals(listOf("epub", "zip", "pdf"), groups[0].map { it.substringAfterLast('.') })
     }
+    @Test fun pagedFormatsComeLast() { assertEquals(listOf("txt", "pdf", "djvu"), listOf("djvu", "txt", "pdf").sortedBy(Editions::rank)); assertEquals(Editions.key("/b/Book.djv"), Editions.key("/b/book.pdf")) }
     @Test fun oddNames() { assertEquals("/b/.epub", Editions.key("/b/.epub")); assertEquals("/b/book", Editions.key("/b/Book")) }
 }

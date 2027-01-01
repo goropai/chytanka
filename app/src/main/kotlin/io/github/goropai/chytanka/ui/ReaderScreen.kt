@@ -180,9 +180,9 @@ fun ReaderScreen(bookId: Long, previewId: Long, onClose: () -> Unit, onTranslate
         if (error != null) Column(Modifier.padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             Text(error!!); Spacer(Modifier.height(16.dp))
             if (scan) Button(onRecognize) { Text("Розпізнати текст") }
-            if (onPdfPages != null) Button(onPdfPages) { Text("Відкрити сторінки PDF") }
+            if (onPdfPages != null) Button(onPdfPages) { Text("Відкрити сторінки книги") }
             others.forEach { o -> Button({ onFormat(o) }) { Text("Відкрити ${o.kind}") } }
-            TextButton(onClose) { Text("Назад") }
+            TextButton(onClose) { Text(if (scan) "До бібліотеки" else "Назад") }
         } else Column(horizontalAlignment = Alignment.CenterHorizontally) {
             // Індикатор читає значення пізніше за композицію, тож потрібна незмінна копія.
             val p = context.app.library.converting.collectAsStateWithLifecycle().value
@@ -256,7 +256,7 @@ private fun Reader(s: ReaderState, onClose: () -> Unit, onTranslate: (Long) -> U
                         IconButton({ scope.launch { val old = marks.firstOrNull { it.chapter == s.chapter && it.block == s.block && kotlin.math.abs(it.offset - s.offset) < 40 }; if (old != null) app.dao.delete(old) else app.dao.insert(Bookmark(bookId = s.bookId, chapter = s.chapter, block = s.block, offset = s.offset, text = s.text.trim().take(120), created = System.currentTimeMillis())) } }) { Icon(if (marked) Icons.Default.Bookmark else Icons.Default.BookmarkBorder, "Закладка") }
                         IconButton({ onTranslate(s.bookId) }) { Icon(Icons.Default.Translate, "Перекласти книгу") }
                     }
-                    if (onPdfPages != null) IconButton(onPdfPages) { Icon(Icons.Default.PictureAsPdf, "Сторінки PDF") }
+                    if (onPdfPages != null) IconButton(onPdfPages) { Icon(Icons.Default.PictureAsPdf, "Сторінки книги") }
                     if (others.size == 1) TextButton({ onFormat(others[0]) }) { Text(others[0].kind) } else if (others.isNotEmpty()) Box {
                         var pick by remember { mutableStateOf(false) }; TextButton({ pick = true }) { Text("Формат") }
                         DropdownMenu(pick, { pick = false }) { others.forEach { o -> DropdownMenuItem({ Text(o.kind) }, { pick = false; onFormat(o) }) } }
