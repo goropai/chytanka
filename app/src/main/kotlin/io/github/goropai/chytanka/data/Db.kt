@@ -19,7 +19,11 @@ data class Book(
     val page: Int = 0, val textMode: Boolean = false,
     /** Назву й авторів вказав користувач: перегляд файлів їх більше не змінює. */
     @ColumnInfo(defaultValue = "0") val named: Boolean = false,
+    /** Користувач виключив документ із бібліотеки: файл лишається на телефоні, але його ніде не видно й ШІ в ньому не шукає. */
+    @ColumnInfo(defaultValue = "0") val excluded: Boolean = false,
 ) {
+    /** Чи є книга в бібліотеці. */
+    val shown get() = !trashed && !missing && !excluded
     /** Дочитано до кінця або позначено вручну: у багатьох книгах після тексту йдуть примітки, які не гортають. toRead лишився від давнього розділу. */
     val finished get() = haveRead || progress >= .995f
     /** Книга з багатьох файлів в одній теці: [path] вказує на теку. */
@@ -99,6 +103,16 @@ data class Translation(
     val resumeAt: Long? = null,
 )
 
+/** Розмова про книги. [scope]: «all», «shelf:3» або «book:12». */
+@Entity data class Chat(@PrimaryKey(autoGenerate = true) val id: Long = 0, val title: String, val scope: String, val updated: Long)
+
+/** [sources] - перелік Found у JSON, [basis] - на чому ґрунтується відповідь, [cost] - вартість у доларах за цінами моделі. */
+@Entity(foreignKeys = [ForeignKey(Chat::class, ["id"], ["chatId"], ForeignKey.CASCADE)], indices = [Index("chatId")])
+data class Message(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0, val chatId: Long, val mine: Boolean, val text: String, val sources: String = "[]", val basis: String = "",
+    val engine: String? = null, val note: String? = null, val input: Long = 0, val output: Long = 0, val cost: Double = 0.0, val created: Long,
+)
+
 @Dao
 interface Books {
     @Query("SELECT * FROM Book") fun all(): Flow<List<Book>>
@@ -158,9 +172,20 @@ interface Books {
     @Query("UPDATE Translation SET done=:done, total=:total, offlineUnits=:offline, engine=:engine, message=:message, inputTokens=inputTokens+:input, outputTokens=outputTokens+:output WHERE id=:id")
     suspend fun progress(id: Long, done: Int, total: Int, offline: Int, engine: String?, message: String?, input: Long, output: Long)
     @Query("DELETE FROM Translation WHERE id=:id") suspend fun deleteTranslation(id: Long)
+
+    @Query("SELECT * FROM Chat ORDER BY updated DESC") fun chats(): Flow<List<Chat>>
+    @Query("SELECT * FROM Chat WHERE id=:id") suspend fun chat(id: Long): Chat?
+    @Query("SELECT * FROM Message WHERE chatId=:id ORDER BY id") fun messages(id: Long): Flow<List<Message>>
+    @Insert suspend fun insert(c: Chat): Long
+    @Insert suspend fun insert(m: Message): Long
+    @Query("UPDATE Chat SET updated=:time WHERE id=:id") suspend fun touch(id: Long, time: Long)
+    @Query("UPDATE Chat SET scope=:scope WHERE id=:id") suspend fun scope(id: Long, scope: String)
+    @Query("UPDATE Chat SET title=:title WHERE id=:id") suspend fun renameChat(id: Long, title: String)
+    @Query("SELECT * FROM Message") suspend fun allMessages(): List<Message>
+    @Query("DELETE FROM Chat WHERE id=:id") suspend fun deleteChat(id: Long)
 }
 
-@Database(entities = [Book::class, Bookmark::class, Quote::class, Shelf::class, ShelfBook::class, AudioBook::class, Translation::class], version = 4, exportSchema = false)
+@Database(entities = [Book::class, Bookmark::class, Quote::class, Shelf::class, ShelfBook::class, AudioBook::class, Translation::class, Chat::class, Message::class], version = 6, exportSchema = false)
 abstract class Db : RoomDatabase() {
     abstract fun books(): Books
     companion object { fun open(c: Context) = Room.databaseBuilder(c, Db::class.java, "library.db").addMigrations(object : Migration(1, 2) {
@@ -171,5 +196,13 @@ abstract class Db : RoomDatabase() {
     }, object : Migration(3, 4) {
         // Назвою PDF раніше ставало ім'я файлу: такі книги переглядаємо ще раз.
         override fun migrate(db: SupportSQLiteDatabase) { db.execSQL("ALTER TABLE Book ADD COLUMN named INTEGER NOT NULL DEFAULT 0"); db.execSQL("UPDATE Book SET scanned = 0 WHERE format = 'pdf'") }
+    }, object : Migration(4, 5) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            db.execSQL("CREATE TABLE IF NOT EXISTS `Chat` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `title` TEXT NOT NULL, `scope` TEXT NOT NULL, `updated` INTEGER NOT NULL)")
+            db.execSQL("CREATE TABLE IF NOT EXISTS `Message` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `chatId` INTEGER NOT NULL, `mine` INTEGER NOT NULL, `text` TEXT NOT NULL, `sources` TEXT NOT NULL, `basis` TEXT NOT NULL, `engine` TEXT, `note` TEXT, `input` INTEGER NOT NULL, `output` INTEGER NOT NULL, `cost` REAL NOT NULL, `created` INTEGER NOT NULL, FOREIGN KEY(`chatId`) REFERENCES `Chat`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE )")
+            db.execSQL("CREATE INDEX IF NOT EXISTS `index_Message_chatId` ON `Message` (`chatId`)")
+        }
+    }, object : Migration(5, 6) {
+        override fun migrate(db: SupportSQLiteDatabase) { db.execSQL("ALTER TABLE Book ADD COLUMN excluded INTEGER NOT NULL DEFAULT 0") }
     }).build() }
 }

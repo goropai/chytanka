@@ -19,6 +19,7 @@ class App : Application() {
     val dao by lazy { db.books() }
     val prefs by lazy { Prefs(this) }
     val library by lazy { Library(this, dao) }
+    val chats by lazy { io.github.goropai.chytanka.chat.Chats(this) }
     val updater by lazy { Updater(this) }
 
     override fun onCreate() {

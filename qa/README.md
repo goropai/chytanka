@@ -22,4 +22,4 @@
 Умови: …
 1. Дія → очікуваний результат
 ```
-Префікси: LIB, READ, PDF, TTS, AUDIO, TR, SET, ROB, UPD, SCR (розміри екрана).
+Префікси: LIB, READ, PDF, TTS, AUDIO, TR, SET, ROB, UPD, CHAT, SCR (розміри екрана).

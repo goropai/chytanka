@@ -70,11 +70,11 @@ object Engines {
 
     fun keyName(engine: String) = when (engine) { "claude" -> KEY_CLAUDE; "geminiPaid", "geminiFlex" -> KEY_PAID; else -> KEY_FREE }
 
-    private fun create(engine: String, model: String, key: String, thinking: String? = null): LlmEngine = when (engine) {
+    private fun create(engine: String, model: String, key: String, thinking: String? = null, chat: Boolean = false): LlmEngine = when (engine) {
         "claude" -> ClaudeEngine(key, model)
         "geminiPaid" -> GeminiEngine(key, model, false, thinking = level(model, thinking))
         "geminiFlex" -> GeminiEngine(key, model, false, flex = true, thinking = level(model, thinking))
-        else -> GeminiEngine(key, model, true)
+        else -> GeminiEngine(key, model, true, thinking = if (chat) level(model, thinking) else null)
     }
 
     /** Старіші моделі відхиляють запит із рівнем роздумів, тому задаємо його лише тим, про які знаємо. */
@@ -88,7 +88,7 @@ object Engines {
     /** Рушій і модель одним рядком: «geminiFree/gemini-helium». «geminiFlex» - платний ключ за тарифом Flex. */
     fun spec(s: Settings, engine: String = if (s.engine == "geminiPaid" && s.geminiFlex) "geminiFlex" else s.engine) = "$engine/${modelOf(engine, s)}"
 
-    fun forSpec(c: Context, spec: String, thinking: String = c.app.prefs.now.geminiThinking): LlmEngine? { val (e, m) = spec.split('/', limit = 2); return c.app.prefs.key(keyName(e)).takeIf { it.isNotBlank() }?.let { create(e, m, it, thinking) } }
+    fun forSpec(c: Context, spec: String, thinking: String = c.app.prefs.now.geminiThinking, chat: Boolean = false): LlmEngine? { val (e, m) = spec.split('/', limit = 2); return c.app.prefs.key(keyName(e)).takeIf { it.isNotBlank() }?.let { create(e, m, it, thinking, chat) } }
 
     fun title(spec: String): String {
         val (e, m) = spec.split('/', limit = 2)

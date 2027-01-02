@@ -126,7 +126,7 @@ class Library(private val context: Context, private val dao: Books) {
                         else if (old.size != size || old.modified != modified) dao.update(old.copy(size = size, modified = modified, scanned = false, missing = false))
                     }
                     scanAudio(audio)
-                    val fresh = dao.list().filter { !it.scanned && !it.missing }
+                    val fresh = dao.list().filter { !it.scanned && !it.missing && !it.excluded }
                     fresh.forEachIndexed { i, b -> currentCoroutineContext().ensureActive(); scanning.value = "Опис книг: ${i + 1} з ${fresh.size}"
                         if (b.archive != null && !place(b, Archives.split(b.path)!!.second).exists()) {
                             var sum = b.size; val more = fresh.drop(i + 1).filter { x -> x.archive == b.archive && (sum + x.size < BATCH).also { if (it) sum += x.size } }
@@ -197,7 +197,7 @@ class Library(private val context: Context, private val dao: Books) {
     } } }
 
     /** Усі формати книги [id], від найзручнішого. */
-    suspend fun forms(id: Long): List<Book> = withContext(Dispatchers.Default) { val l = dao.list(); l.firstOrNull { it.id == id }?.let { b -> Title.of(l.filter { it.id == id || !it.trashed && !it.missing }).first { t -> t.forms.any { it.id == b.id } }.forms }.orEmpty() }
+    suspend fun forms(id: Long): List<Book> = withContext(Dispatchers.Default) { val l = dao.list(); l.firstOrNull { it.id == id }?.let { b -> Title.of(l.filter { it.id == id || it.shown }).first { t -> t.forms.any { it.id == b.id } }.forms }.orEmpty() }
 
     /** Частка книги, з якої відкрити її після перемикання формату; забирає той екран, що відкриває. */
     val shares = java.util.concurrent.ConcurrentHashMap<Long, Float>()
@@ -289,9 +289,11 @@ class Library(private val context: Context, private val dao: Books) {
         val parts = if (b.isFolder) withContext(Dispatchers.IO) { parts(f) } else emptyList()
         val (size, modified) = if (b.isFolder) sum(parts) else if (b.archive != null) b.size to b.modified else f.length() to f.lastModified()
         val out = File(epubs, "${b.id}-$size-$modified-v${if (b.isFolder) FOLDERS else CONVERTER}${ocr?.let { "-o$it" }.orEmpty()}.epub")
+        // Готова книга відкривається одразу, навіть якщо саме перетворюється інша.
+        if (out.exists()) { out.setLastModified(System.currentTimeMillis()); return out }
         return convertLock.withLock {
             if (!out.exists()) {
-                runInterruptible(Dispatchers.IO) { if (b.paged) pdf(f, out, b) else if (b.isFolder) folder(f, parts, out, b) else Converters.toEpub(f, out) }
+                runInterruptible(Dispatchers.IO) { if (b.paged) pdf(f, out, b) else { val part = File(out.path + ".part"); try { if (b.isFolder) folder(f, parts, part, b) else Converters.toEpub(f, part); part.renameTo(out) } finally { part.delete() } } }
                 val old = epubs.listFiles()?.filter { it.name.startsWith("${b.id}-") && it != out }.orEmpty()
                 old.maxByOrNull { it.lastModified() }?.let { relocate(b.id, it, out) }
                 old.forEach { it.delete() }

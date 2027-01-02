@@ -83,6 +83,7 @@ class GeminiEngine(
             code == 400 && "API_KEY_INVALID" in text || code == 401 || code == 402 || code == 403 -> EngineException.Unavailable("Gemini: $message")
             code == 404 -> EngineException.Unavailable("Gemini: модель $model недоступна")
             code == 503 && flex -> EngineException.Busy("Gemini: тариф Flex зараз перевантажений")
+            code == 503 -> EngineException.Transient("Сервери Gemini зараз перевантажені. Спробуйте пізніше або виберіть іншу модель.")
             code >= 500 || code == 408 -> EngineException.Transient("Gemini: $message")
             else -> EngineException.BadOutput("Gemini: $message")
         }

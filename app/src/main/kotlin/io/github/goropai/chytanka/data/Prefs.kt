@@ -32,6 +32,8 @@ data class Settings(
     /** geminiFree | geminiPaid | claude */
     val engine: String = "geminiFree", val geminiFreeModel: String = "gemini-helium", val geminiPaidModel: String = "gemini-4-carbon", val geminiFlex: Boolean = true, val geminiThinking: String = "medium", val claudeModel: String = "claude-opus-5-6",
     val offlineFallback: Boolean = true, val target: String = "uk", val review: Boolean = false,
+    /** «Співрозмовник». [chatModel] порожня, коли безкоштовні моделі перебираємо автоматично. */
+    val chatModel: String = "", val chatLength: String = "normal", val chatGeneral: Boolean = true, val chatInstruction: String = "", val chatExcerpts: Int = 8, /** Групи в історії розмов: time або book. */ val chatGroup: String = "time",
     val autoUpdate: Boolean = true, val skippedVersion: String = "",
 )
 
@@ -54,6 +56,7 @@ class Prefs(context: Context) {
             ttsVoices = p.getStringSet("ttsVoices", emptySet())!!.filter { '=' in it }.associate { it.substringBefore('=') to it.substringAfter('=') },
             engine = p.getString("engine", d.engine)!!, geminiFreeModel = p.getString("geminiFreeModel", d.geminiFreeModel)!!, geminiPaidModel = p.getString("geminiPaidModel", d.geminiPaidModel)!!, geminiFlex = p.getBoolean("geminiFlex", d.geminiFlex), geminiThinking = p.getString("geminiThinking", d.geminiThinking)!!, claudeModel = p.getString("claudeModel", d.claudeModel)!!,
             offlineFallback = p.getBoolean("offlineFallback", d.offlineFallback), target = p.getString("target", d.target)!!, review = p.getBoolean("review", d.review),
+            chatModel = p.getString("chatModel", d.chatModel)!!, chatLength = p.getString("chatLength", d.chatLength)!!, chatGeneral = p.getBoolean("chatGeneral", d.chatGeneral), chatInstruction = p.getString("chatInstruction", d.chatInstruction)!!, chatExcerpts = p.getInt("chatExcerpts", d.chatExcerpts), chatGroup = p.getString("chatGroup", d.chatGroup)!!,
             autoUpdate = p.getBoolean("autoUpdate", d.autoUpdate), skippedVersion = p.getString("skippedVersion", "")!!,
         )
     }
@@ -65,6 +68,7 @@ class Prefs(context: Context) {
             .putBoolean("volumeKeys", s.volumeKeys).putString("orientation", s.orientation).putString("sort", s.sort).putBoolean("grid", s.grid).putBoolean("allAudio", s.allAudio).putBoolean("servicePages", s.servicePages).putInt("autoText", s.autoText).putInt("autoPdf", s.autoPdf).putFloat("ttsSpeed", s.ttsSpeed).putFloat("ttsPitch", s.ttsPitch)
             .putStringSet("ttsVoices", s.ttsVoices.map { "${it.key}=${it.value}" }.toSet()).putString("engine", s.engine).putString("geminiFreeModel", s.geminiFreeModel).putString("geminiPaidModel", s.geminiPaidModel).putBoolean("geminiFlex", s.geminiFlex).putString("geminiThinking", s.geminiThinking)
             .putString("claudeModel", s.claudeModel).putBoolean("offlineFallback", s.offlineFallback).putString("target", s.target).putBoolean("review", s.review)
+            .putString("chatModel", s.chatModel).putString("chatLength", s.chatLength).putBoolean("chatGeneral", s.chatGeneral).putString("chatInstruction", s.chatInstruction).putInt("chatExcerpts", s.chatExcerpts).putString("chatGroup", s.chatGroup)
             .putBoolean("autoUpdate", s.autoUpdate).putString("skippedVersion", s.skippedVersion).apply()
     }
 

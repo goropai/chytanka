@@ -123,7 +123,7 @@
     turn,
     anchor(id) { const e = document.getElementById(id) || document.getElementsByName(id)[0]; if (!e) return false; mark = null; const q = e.getBoundingClientRect(); if (scroll) setPos(q.top + pos() - 20); else show(Math.floor((q.left + pos() + 1) / W)); report(); return true; },
     speak(b, s, e) { if (!window.Highlight) return; const r = b < 0 ? null : range(b, s, b, e); CSS.highlights.delete('speech'); if (r) { CSS.highlights.set('speech', new Highlight(r)); mark = [b, s]; reveal(r, true); } },
-    found(b, s, e) { const r = range(b, s, b, e); if (r) { mark = null; if (window.Highlight) CSS.highlights.set('found', new Highlight(r)); reveal(r); } },
+    found(b, s, e, last = b) { const r = range(b, s, last, e); if (r) { mark = null; if (window.Highlight) CSS.highlights.set('found', new Highlight(r)); reveal(r); } },
     quotes(list) {
       quotes = list; if (!window.Highlight) return;
       for (let c = 0; c < 4; c++) { const rs = list.filter(q => q.color === c).map(q => range(q.sb, q.so, q.eb, q.eo)).filter(Boolean); if (rs.length) CSS.highlights.set('q' + c, new Highlight(...rs)); else CSS.highlights.delete('q' + c); }

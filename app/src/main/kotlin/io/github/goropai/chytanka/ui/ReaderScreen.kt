@@ -63,7 +63,7 @@ import kotlin.math.roundToInt
 val quoteColors = listOf(Color(0xFFFFD54F), Color(0xFF81C784), Color(0xFF64B5F6), Color(0xFFF06292))
 fun parseColor(s: String) = Color(android.graphics.Color.parseColor(s))
 
-class Hit(val chapter: Int, val block: Int, val start: Int, val end: Int, val snippet: String)
+class Hit(val chapter: Int, val block: Int, val start: Int, val end: Int, val snippet: String, /** Блок, у якому закінчується знайдене. */ val last: Int = block)
 
 /** Стан відкритої книги. bookId = 0 означає перегляд незбереженого перекладу: позиція не записується. */
 class ReaderState(private val context: Context, val bookId: Long, val file: File, val book: EpubBook, private val scope: CoroutineScope, start: Book?) : ReaderEvents {
@@ -123,13 +123,15 @@ class ReaderState(private val context: Context, val bookId: Long, val file: File
     }
     /** Після перемикання формату: частка книги, з якої почати. */
     var share: Float? = null
-    fun begin() { val f = share; share = null; if (f != null) openFraction(f) else open(chapter, """{"block":$block,"offset":$offset}""") }
+    /** Перехід за посиланням зі «Співрозмовника»: лише подивитися. Місце читання розпочатої книги не змінюємо зовсім, а нерозпочату вважаємо відкритою, коли її гортають далі. */
+    private val begun = (start?.progress ?: 0f) > 0; var visit: Hit? = null; var visiting = false; private val seen = HashSet<Pair<Int, Int>>()
+    fun begin() { visit?.let { h -> visit = null; visiting = true; found = h; open(h.chapter, """{"block":${h.block},"offset":${h.start}}""", true); return }; val f = share; share = null; if (f != null) openFraction(f) else open(chapter, """{"block":$block,"offset":$offset}""") }
     fun paintQuotes() { if (ready) web.js("R.quotes([${quotes.filter { it.chapter == chapter }.joinToString(",") { """{"id":"${it.id}","sb":${it.startBlock},"so":${it.startOffset},"eb":${it.endBlock},"eo":${it.endOffset},"color":${it.color}}""" }}])") }
     /** Сторінки цього розділу вже пораховано; доти номер і частка прочитаного - лише заготовка. */
     private var counted by mutableStateOf(false); val numbered get() = counted || measured.isNotEmpty()
-    fun save() { if (bookId > 0 && ready && counted && chapter !in book.hidden) { val p = progress; val c = chapter; val b = block; val o = offset; context.app.scope.launch { context.app.dao.position(bookId, c, b, o, p, System.currentTimeMillis()) } } }
+    fun save() { if (bookId > 0 && !visiting && ready && counted && chapter !in book.hidden) { val p = progress; val c = chapter; val b = block; val o = offset; context.app.scope.launch { context.app.dao.position(bookId, c, b, o, p, System.currentTimeMillis()) } } }
 
-    override fun onReady() { ready = true; paintQuotes(); found?.takeIf { it.chapter == chapter }?.let { web.js("R.found(${it.block},${it.start},${it.end})") }; found = null; if (auto) pushAuto(true); TtsService.state.value?.let { follow(it) } }
+    override fun onReady() { ready = true; paintQuotes(); found?.takeIf { it.chapter == chapter }?.let { web.js("R.found(${it.block},${it.start},${it.end},${it.last})") }; found = null; if (auto) pushAuto(true); TtsService.state.value?.let { follow(it) } }
     /** Змінюється, коли сторінку треба створити заново після падіння рушія. */
     var generation by mutableIntStateOf(0); private var crashed = 0L
     override fun onCrash() {
@@ -137,7 +139,7 @@ class ReaderState(private val context: Context, val bookId: Long, val file: File
         if (now - crashed < 15_000) error = "Не вдалося показати цей розділ. Спробуйте вимкнути стилі видавця у вікні «Вигляд»." else generation++
         crashed = now
     }
-    override fun onPage(page: Int, pages: Int, block: Int, offset: Int, text: String) { count(pages.coerceAtLeast(1)); this.page = page; this.block = block; this.offset = offset; this.text = text; save() }
+    override fun onPage(page: Int, pages: Int, block: Int, offset: Int, text: String) { count(pages.coerceAtLeast(1)); this.page = page; this.block = block; this.offset = offset; this.text = text; if (visiting && !begun) { seen += chapter to page; if (seen.size > 5) visiting = false }; save() }
     private fun count(n: Int) { counted = true
         val l = look().let { listOf(it.fontSize, it.lineHeight, it.margin, it.font, it.justify, it.hyphens, it.scroll, it.publisherStyles, web.width) }
         if (l != layout) { measured.clear(); layout = l }
@@ -159,8 +161,23 @@ class ReaderState(private val context: Context, val bookId: Long, val file: File
     }
 }
 
+/** Місце уривка. Якщо книгу відтоді перетворено наново, шукаємо його за початком тексту. */
+private fun locate(book: EpubBook, f: io.github.goropai.chytanka.core.chat.Found): Hit {
+    fun clean(t: String) = io.github.goropai.chytanka.core.chat.Passages.clean(t)
+    val key = f.text.lineSequence().first().take(60)
+    // Уривок часто складається з кількох абзаців: рахуємо, де закінчується останній.
+    fun hit(c: Int, b: Int, blocks: List<String>, from: Int): Hit {
+        var left = f.text.length; var i = b; var at = from
+        while (true) { val n = clean(blocks[i].substring(at)).length; if (n >= left - 1 || i == blocks.lastIndex) return Hit(c, b, from, (at + left).coerceAtMost(blocks[i].length), "", i); if (n > 0) left -= n + 1; i++; at = 0 }
+    }
+    val near = runCatching { book.chapter(f.chapter).blocks }.getOrNull(); val here = near?.getOrNull(f.block)
+    if (here != null && f.offset < here.length && clean(here.substring(f.offset)).startsWith(key)) return hit(f.chapter, f.block, near, f.offset)
+    for (c in book.spine.indices) { val blocks = runCatching { book.chapter(c).blocks }.getOrNull() ?: continue; blocks.forEachIndexed { b, t -> if (key in clean(t)) return hit(c, b, blocks, t.indexOf(key.take(20)).coerceAtLeast(0)) } }
+    return Hit(f.chapter.coerceIn(book.spine.indices), 0, 0, 0, "")
+}
+
 @Composable
-fun ReaderScreen(bookId: Long, previewId: Long, onClose: () -> Unit, onTranslate: (Long) -> Unit, onPdfPages: (() -> Unit)?, others: List<Book> = emptyList(), onFormat: (Book) -> Unit = {}, onRecognize: () -> Unit = {}) {
+fun ReaderScreen(bookId: Long, previewId: Long, onClose: () -> Unit, onTranslate: (Long) -> Unit, onPdfPages: (() -> Unit)?, others: List<Book> = emptyList(), onFormat: (Book) -> Unit = {}, onRecognize: () -> Unit = {}, spot: io.github.goropai.chytanka.core.chat.Found? = null) {
     val context = LocalContext.current; val scope = rememberCoroutineScope(); var scan by remember { mutableStateOf(false) }
     var state by remember { mutableStateOf<ReaderState?>(null) }; var error by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(bookId, previewId) {
@@ -169,8 +186,9 @@ fun ReaderScreen(bookId: Long, previewId: Long, onClose: () -> Unit, onTranslate
             val file = if (previewId > 0) File(context.app.jobDir(previewId), "result.epub") else context.app.library.epub(b ?: error("Книгу не знайдено"))
             val epub = withContext(Dispatchers.IO) { EpubBook(file).also { it.showAll = context.app.prefs.now.servicePages; it.toc; it.hidden; it.aboutPages } }
             if (b != null) b = context.app.dao.get(bookId) // нове перетворення могло перенести місце читання
-            state = ReaderState(context.applicationContext, bookId, file, epub, scope, b).also { it.share = context.app.library.shares.remove(bookId) }
-            if (b != null) context.app.dao.opened(b.id, System.currentTimeMillis())
+            val hit = spot?.let { withContext(Dispatchers.IO) { locate(epub, it) } }
+            state = ReaderState(context.applicationContext, bookId, file, epub, scope, b).also { it.share = context.app.library.shares.remove(bookId); it.visit = hit }
+            if (b != null && hit == null) context.app.dao.opened(b.id, System.currentTimeMillis())
         } catch (e: CancellationException) { throw e } catch (e: NoTextLayer) { scan = true; error = "Ця книга складається зі знімків сторінок. Щоб читати її як текст, слухати чи перекладати, спершу розпізнайте текст." } catch (e: Exception) { error = e.message ?: "Не вдалося відкрити книгу" }
     }
     DisposableEffect(Unit) { onDispose { state?.save(); state?.book?.close() } }
@@ -296,7 +314,7 @@ private fun Reader(s: ReaderState, onClose: () -> Unit, onTranslate: (Long) -> U
     note?.let { q -> QuoteDialog(q, { note = null }) }
     translate?.let { t -> TranslateDialog(t, s.language) { translate = null } }
 
-    if (sheet != null) ModalBottomSheet({ sheet = null }, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = sheet != "style")) {
+    if (sheet != null) Sheet({ sheet = null }, sheet != "style") {
         when (sheet) {
             "toc" -> TocSheet(s, marks, { sheet = null; s.menu = false }) 
             "quotes" -> LazyColumn(Modifier.fillMaxHeight(.8f)) {

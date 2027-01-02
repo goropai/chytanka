@@ -85,5 +85,5 @@ fun PlayerScreen(id: Long, back: () -> Unit) {
             } }
         }
     }
-    if (list) ModalBottomSheet({ list = false }) { LazyColumn(state = rememberLazyListState((track - 3).coerceAtLeast(0))) { itemsIndexed(tracks) { i, f -> Text("${i + 1}. ${f.nameWithoutExtension}", Modifier.fillMaxWidth().clickable { c?.seekTo(i, 0); c?.play(); list = false }.padding(20.dp, 12.dp), fontWeight = if (i == track) FontWeight.Bold else null, color = if (i == track) MaterialTheme.colorScheme.primary else androidx.compose.ui.graphics.Color.Unspecified) } } }
+    if (list) Sheet({ list = false }, false) { LazyColumn(state = rememberLazyListState((track - 3).coerceAtLeast(0))) { itemsIndexed(tracks) { i, f -> Text("${i + 1}. ${f.nameWithoutExtension}", Modifier.fillMaxWidth().clickable { c?.seekTo(i, 0); c?.play(); list = false }.padding(20.dp, 12.dp), fontWeight = if (i == track) FontWeight.Bold else null, color = if (i == track) MaterialTheme.colorScheme.primary else androidx.compose.ui.graphics.Color.Unspecified) } } }
 }
