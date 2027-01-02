@@ -25,6 +25,8 @@ interface LlmEngine {
     val maxChars: Int
     val parallelism: Int
     suspend fun complete(system: String, user: String, schema: JsonObject): LlmReply
+    /** Те саме, але [onPart] отримує весь JSON, написаний на цю мить. Може викликатися з іншого потоку. */
+    suspend fun stream(system: String, user: String, schema: JsonObject, onPart: (String) -> Unit): LlmReply = complete(system, user, schema)
 }
 
 /** Простий перекладач без контексту (офлайн на пристрої). */

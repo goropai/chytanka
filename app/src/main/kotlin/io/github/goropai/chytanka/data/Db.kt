@@ -111,6 +111,8 @@ data class Translation(
 data class Message(
     @PrimaryKey(autoGenerate = true) val id: Long = 0, val chatId: Long, val mine: Boolean, val text: String, val sources: String = "[]", val basis: String = "",
     val engine: String? = null, val note: String? = null, val input: Long = 0, val output: Long = 0, val cost: Double = 0.0, val created: Long,
+    /** Готовий запит до всього тексту: «book:12», «chapter:12:3» або «recap:12:5:40». */
+    val preset: String? = null,
 )
 
 @Dao
@@ -178,6 +180,7 @@ interface Books {
     @Query("SELECT * FROM Message WHERE chatId=:id ORDER BY id") fun messages(id: Long): Flow<List<Message>>
     @Insert suspend fun insert(c: Chat): Long
     @Insert suspend fun insert(m: Message): Long
+    @Query("SELECT * FROM Message WHERE preset=:preset AND mine=0 ORDER BY id DESC LIMIT 1") suspend fun ready(preset: String): Message?
     @Query("UPDATE Chat SET updated=:time WHERE id=:id") suspend fun touch(id: Long, time: Long)
     @Query("UPDATE Chat SET scope=:scope WHERE id=:id") suspend fun scope(id: Long, scope: String)
     @Query("UPDATE Chat SET title=:title WHERE id=:id") suspend fun renameChat(id: Long, title: String)
@@ -185,7 +188,7 @@ interface Books {
     @Query("DELETE FROM Chat WHERE id=:id") suspend fun deleteChat(id: Long)
 }
 
-@Database(entities = [Book::class, Bookmark::class, Quote::class, Shelf::class, ShelfBook::class, AudioBook::class, Translation::class, Chat::class, Message::class], version = 6, exportSchema = false)
+@Database(entities = [Book::class, Bookmark::class, Quote::class, Shelf::class, ShelfBook::class, AudioBook::class, Translation::class, Chat::class, Message::class], version = 7, exportSchema = false)
 abstract class Db : RoomDatabase() {
     abstract fun books(): Books
     companion object { fun open(c: Context) = Room.databaseBuilder(c, Db::class.java, "library.db").addMigrations(object : Migration(1, 2) {
@@ -204,5 +207,7 @@ abstract class Db : RoomDatabase() {
         }
     }, object : Migration(5, 6) {
         override fun migrate(db: SupportSQLiteDatabase) { db.execSQL("ALTER TABLE Book ADD COLUMN excluded INTEGER NOT NULL DEFAULT 0") }
+    }, object : Migration(6, 7) {
+        override fun migrate(db: SupportSQLiteDatabase) { db.execSQL("ALTER TABLE Message ADD COLUMN preset TEXT") }
     }).build() }
 }

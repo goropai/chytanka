@@ -111,6 +111,11 @@ class BookIndex(private val context: Context) {
         }
     }
 
+    /** Увесь текст книги за порядком. */
+    suspend fun all(book: Long, title: String): List<Found> = withContext(Dispatchers.IO) {
+        helper.readableDatabase.rawQuery("SELECT chapter, block, offset, section, text FROM passage WHERE book = $book ORDER BY chapter, block, offset", null).use { c -> buildList { while (c.moveToNext()) add(Found(book, title, c.getInt(0), c.getInt(1), c.getInt(2), c.getString(3), c.getString(4))) } }
+    }
+
     companion object {
         /** Збільшити після змін у нарізці тексту. */
         private const val VERSION = 1

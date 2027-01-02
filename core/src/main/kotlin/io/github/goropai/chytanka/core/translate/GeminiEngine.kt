@@ -37,7 +37,26 @@ class GeminiEngine(
     /** Запит із зображенням JPEG. */
     suspend fun look(system: String, user: String, jpeg: ByteArray, schema: JsonObject) = ask(system, user, jpeg, schema)
 
+    override suspend fun stream(system: String, user: String, schema: JsonObject, onPart: (String) -> Unit): LlmReply {
+        val chunks = ArrayList<JsonObject>(); val written = StringBuilder()
+        val (code, text) = http.await(request(system, user, null, schema, "streamGenerateContent?alt=sse")) { line ->
+            if (!line.startsWith("data:")) return@await
+            val chunk = runCatching { Json.parseToJsonElement(line.substring(5)).jsonObject }.getOrNull() ?: return@await
+            chunks += chunk; val t = textOf(chunk); if (t.isNotEmpty()) { written.append(t); onPart(written.toString()) }
+        }
+        if (code != 200) throw error(code, text)
+        // Помилка посеред потоку приходить з кодом 200.
+        chunks.firstNotNullOfOrNull { it["error"] as? JsonObject }?.let { e -> throw error(e["code"]?.jsonPrimitive?.intOrNull ?: 500, buildJsonObject { put("error", e) }.toString()) }
+        return reply(chunks)
+    }
+
     private suspend fun ask(system: String, user: String, jpeg: ByteArray?, schema: JsonObject): LlmReply {
+        val (code, text) = http.await(request(system, user, jpeg, schema, "generateContent"))
+        if (code != 200) throw error(code, text)
+        return reply(listOf(runCatching { Json.parseToJsonElement(text).jsonObject }.getOrElse { throw EngineException.Transient("Gemini: некоректна відповідь") }))
+    }
+
+    private fun request(system: String, user: String, jpeg: ByteArray?, schema: JsonObject, method: String): Request {
         val body = buildJsonObject {
             putJsonObject("systemInstruction") { putJsonArray("parts") { addJsonObject { put("text", system) } } }
             putJsonArray("contents") { addJsonObject { put("role", "user"); putJsonArray("parts") {
@@ -52,18 +71,22 @@ class GeminiEngine(
             }
             if (flex) put("serviceTier", "flex")
         }
-        val request = Request.Builder().url("$baseUrl/v1beta/models/$model:generateContent")
+        return Request.Builder().url("$baseUrl/v1beta/models/$model:$method")
             .header("x-goog-api-key", apiKey).post(body.toString().toRequestBody(JSON_TYPE)).build()
-        val (code, text) = http.await(request)
-        if (code != 200) throw error(code, text)
-        val root = runCatching { Json.parseToJsonElement(text).jsonObject }.getOrElse { throw EngineException.Transient("Gemini: некоректна відповідь") }
-        root["promptFeedback"]?.jsonObject?.get("blockReason")?.let { throw EngineException.BadOutput("Gemini заблокував фрагмент: ${it.jsonPrimitive.content}") }
-        val candidate = root["candidates"]?.jsonArray?.firstOrNull()?.jsonObject ?: throw EngineException.BadOutput("Gemini: порожня відповідь")
-        val finish = candidate["finishReason"]?.jsonPrimitive?.contentOrNull
+    }
+
+    private fun textOf(root: JsonObject) = ((root["candidates"] as? JsonArray)?.firstOrNull()?.jsonObject?.get("content")?.jsonObject?.get("parts") as? JsonArray).orEmpty().map { it.jsonObject }
+        .filter { it["thought"]?.jsonPrimitive?.booleanOrNull != true }.joinToString("") { it["text"]?.jsonPrimitive?.contentOrNull.orEmpty() }
+
+    /** Відповідь цілком або частинами: текст складаємо, а причина завершення й лічильники - в останніх частинах. */
+    private fun reply(roots: List<JsonObject>): LlmReply {
+        roots.firstNotNullOfOrNull { it["promptFeedback"] }?.jsonObject?.get("blockReason")?.let { throw EngineException.BadOutput("Gemini заблокував фрагмент: ${it.jsonPrimitive.content}") }
+        val candidates = roots.mapNotNull { (it["candidates"] as? JsonArray)?.firstOrNull()?.jsonObject }; if (candidates.isEmpty()) throw EngineException.BadOutput("Gemini: порожня відповідь")
+        val finish = candidates.lastOrNull { "finishReason" in it }?.get("finishReason")?.jsonPrimitive?.contentOrNull
+        if (finish == null && roots.size > 1) throw EngineException.Transient("Gemini: відповідь обірвалася")
         if (finish != null && finish != "STOP") throw EngineException.BadOutput("Gemini зупинився: $finish")
-        val out = candidate["content"]?.jsonObject?.get("parts")?.jsonArray.orEmpty().map { it.jsonObject }
-            .filter { it["thought"]?.jsonPrimitive?.booleanOrNull != true }.joinToString("") { it["text"]?.jsonPrimitive?.contentOrNull.orEmpty() }
-        val u = root["usageMetadata"]?.jsonObject
+        val out = roots.joinToString("", transform = ::textOf)
+        val u = roots.lastOrNull { "usageMetadata" in it }?.get("usageMetadata")?.jsonObject
         fun n(k: String) = u?.get(k)?.jsonPrimitive?.longOrNull ?: 0
         return LlmReply(out, Usage(n("promptTokenCount"), n("candidatesTokenCount") + n("thoughtsTokenCount")))
     }
@@ -115,7 +138,8 @@ class GeminiEngine(
     }
 }
 
-internal suspend fun OkHttpClient.await(request: Request): Pair<Int, String> = suspendCancellableCoroutine { cont ->
+/** [onLine] - читати успішну відповідь рядок за рядком, у міру надходження; тоді текст у результаті порожній. */
+internal suspend fun OkHttpClient.await(request: Request, onLine: ((String) -> Unit)? = null): Pair<Int, String> = suspendCancellableCoroutine { cont ->
     val call = newCall(request)
     cont.invokeOnCancellation { call.cancel() }
     call.enqueue(object : Callback {
@@ -125,7 +149,7 @@ internal suspend fun OkHttpClient.await(request: Request): Pair<Int, String> = s
             )
         }
         override fun onResponse(call: Call, response: Response) {
-            val r = runCatching { response.use { it.code to it.body.string() } }
+            val r = runCatching { response.use { r -> if (onLine == null || r.code != 200) r.code to r.body.string() else { val s = r.body.source(); while (true) { val l = s.readUtf8Line() ?: break; if (cont.isActive) onLine(l) }; 200 to "" } } }
             if (cont.isActive) r.fold({ cont.resume(it) }, { cont.resumeWithException(EngineException.Transient("З'єднання перервано", it)) })
         }
     })

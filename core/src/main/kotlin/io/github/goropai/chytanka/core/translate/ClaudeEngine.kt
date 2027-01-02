@@ -40,7 +40,9 @@ class ClaudeEngine(apiKey: String, private val model: String, baseUrl: String? =
 
     private val client: AnthropicClient = AnthropicOkHttpClient.builder().apiKey(apiKey).apply { baseUrl?.let { baseUrl(it) } }.build()
 
-    override suspend fun complete(system: String, user: String, schema: JsonObject): LlmReply {
+    override suspend fun complete(system: String, user: String, schema: JsonObject) = stream(system, user, schema) {}
+
+    override suspend fun stream(system: String, user: String, schema: JsonObject, onPart: (String) -> Unit): LlmReply {
         val format = BetaJsonOutputFormat.builder().schema(
             BetaJsonOutputFormat.Schema.builder().apply { schema.forEach { (k, v) -> putAdditionalProperty(k, JsonValue.from(v.plain())) } }.build(),
         ).build()
@@ -54,8 +56,13 @@ class ClaudeEngine(apiKey: String, private val model: String, baseUrl: String? =
             }.build()
         val message = try {
             runInterruptible(Dispatchers.IO) {
-                val acc = BetaMessageAccumulator.create()
-                client.beta().messages().createStreaming(params).use { s -> s.stream().forEach { acc.accumulate(it) } }
+                val acc = BetaMessageAccumulator.create(); val written = StringBuilder()
+                client.beta().messages().createStreaming(params).use { s -> s.stream().forEach { e ->
+                    acc.accumulate(e)
+                    // Запасна модель починає новий блок і пише відповідь спочатку.
+                    if (e.contentBlockStart().isPresent) written.clear()
+                    e.contentBlockDelta().orElse(null)?.delta()?.text()?.orElse(null)?.let { written.append(it.text()); onPart(written.toString()) }
+                } }
                 acc.message()
             }
         } catch (e: AnthropicException) {
