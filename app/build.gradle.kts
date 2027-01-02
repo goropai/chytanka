@@ -18,8 +18,8 @@ android {
         minSdk = 26
         // 34: з targetSdk 35 Android обмежує фонові служби передавання даних шістьма годинами на добу, а переклад великої книги може тривати довше.
         targetSdk = 34
-        versionCode = 10
-        versionName = "0.1.9"
+        versionCode = 11
+        versionName = "0.2.0"
         buildConfigField("String", "UPDATE_REPO", "\"goropai/chytanka\"")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
