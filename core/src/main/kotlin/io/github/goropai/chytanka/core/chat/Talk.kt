@@ -47,13 +47,18 @@ class Talk(private val engine: LlmEngine, private val options: TalkOptions, priv
         // Спершу шукаємо самі за словами запитання: якщо цього досить, модель відповість з першого звернення, удвічі швидше.
         // Коротке уточнення («а чому?») саме нічого не знайде, тож додаємо до нього попереднє запитання.
         val first = Query(if (Words.terms(question).size < 3) listOfNotNull(history.lastOrNull { it.mine }?.text, question).joinToString(" ") else question, 0)
-        found += search(first, options.excerpts); asked += first
+        found += search(first, options.excerpts); asked += first; var insisted = false
         for (left in ROUNDS downTo 0) {
             onStep(Step.Think)
-            val r = reply(request(question, history, books, outline, found, asked, left), onStep) { json -> partial(json, found)?.let(onPart) }
+            val r = reply(request(question, history, books, outline, found, asked, left, insisted && asked.size == 1), onStep) { json ->
+                // «Не знайдено» до першого власного пошуку моделі не показуємо й не озвучуємо: нижче змусимо її пошукати.
+                if (asked.size > 1 || insisted || left == 0 || basisKey.find(json)?.groupValues?.get(1).let { it != null && it != "none" }) partial(json, found)?.let(onPart)
+            }
             val answer = r["answer"]?.jsonPrimitive?.contentOrNull.orEmpty().trim()
             val queries = (r["queries"] as? JsonArray).orEmpty().mapNotNull { it as? JsonObject }.map { q -> Query(q["text"]?.jsonPrimitive?.contentOrNull.orEmpty().trim(), q["book"]?.jsonPrimitive?.longOrNull?.takeIf { it in known } ?: 0) }
                 .filter { it.text.isNotEmpty() && it !in asked }.distinct().take(6)
+            // Менші моделі здаються, щойно слова запитання не збіглися з книгою, хоч вона може бути іншою мовою.
+            if (queries.isEmpty() && asked.size == 1 && !insisted && left > 0 && r["basis"]?.jsonPrimitive?.contentOrNull == "none") { insisted = true; continue }
             if (answer.isNotEmpty() || queries.isEmpty() || left == 0) return finish(answer.ifEmpty { throw EngineException.BadOutput("ШІ не дав відповіді. Спробуйте запитати інакше.") }, r["basis"]?.jsonPrimitive?.contentOrNull.orEmpty(), found)
             onStep(Step.Search(queries.map { it.text })); asked += queries
             val fresh = queries.map { search(it, options.excerpts) }
@@ -82,7 +87,7 @@ class Talk(private val engine: LlmEngine, private val options: TalkOptions, priv
         } catch (e: EngineException.Transient) { if (again) throw e; again = true; delay(2000) }
     }
 
-    private fun request(question: String, history: List<Turn>, books: List<BookRef>, outline: List<String>, found: List<Found>, asked: List<Query>, left: Int) = buildJsonObject {
+    private fun request(question: String, history: List<Turn>, books: List<BookRef>, outline: List<String>, found: List<Found>, asked: List<Query>, left: Int, insist: Boolean) = buildJsonObject {
         putJsonArray("books") { books.take(300).forEach { b -> addJsonObject { put("id", b.id); put("title", b.title); if (b.author.isNotEmpty()) put("author", b.author); b.language?.let { put("language", it) } } } }
         if (outline.isNotEmpty()) putJsonArray("table_of_contents") { outline.take(200).forEach { add(it.take(160)) } }
         putJsonArray("conversation") { history.takeLast(8).forEach { t -> addJsonObject { put("role", if (t.mine) "reader" else "assistant"); put("text", t.text.replace(shown, "").take(2000)) } } }
@@ -90,6 +95,8 @@ class Talk(private val engine: LlmEngine, private val options: TalkOptions, priv
         putJsonArray("searches_done") { asked.forEach { add(it.text) } }
         put("searches_left", left)
         putJsonArray("excerpts") { found.forEachIndexed { i, f -> addJsonObject { put("n", i + 1); put("book", f.title); if (f.section.isNotEmpty()) put("section", f.section); put("text", f.text) } } }
+        if (insist) put("search_first", "The excerpts do not answer the question yet, but only its own words were searched. Fill \"queries\" now: translate the key words into the languages of the books and add synonyms. Leave \"answer\" empty.")
+        put("answer_language", "the language of this question: ${question.take(200)}")
     }.toString()
 
     companion object {
@@ -107,6 +114,7 @@ class Talk(private val engine: LlmEngine, private val options: TalkOptions, priv
 
         /** Менші моделі інколи пишуть увесь список в один рядок. */
         private val glued = Regex("(?<=[.:;!?⟧]) [*•] (?=\\*\\*)")
+        private val basisKey = Regex("\"basis\"\\s*:\\s*\"(\\w*)\"")
         private val answerKey = Regex("\"answer\"\\s*:\\s*\""); private val cut = Regex("\\[\\[[\\d\\s,;\\[\\]]*$|\\[$")
         /** Початок відповіді з ще не дописаного JSON; null, доки модель до неї не дійшла. Недописане посилання поки ховаємо. */
         fun partial(json: String, found: List<Found>): String? {
@@ -124,7 +132,7 @@ class Talk(private val engine: LlmEngine, private val options: TalkOptions, priv
         fun system(o: TalkOptions): String = """
 You are a well-read companion who talks with a reader about the books in their own library. Input is JSON: "books" (the library or the part the reader chose), sometimes "table_of_contents", the previous "conversation", the new "question", the "excerpts" found so far and how many searches are left.
 
-Return JSON with "queries", "answer" and "basis". Either search or answer, never both.
+Return JSON with "queries", "basis" and "answer", in this order. Either search or answer, never both.
 
 The first excerpts come from a plain search for the words of the question. If they are enough, answer right away.
 
@@ -145,6 +153,6 @@ ${o.instruction.trim().takeIf { it.isNotEmpty() }?.let { "\nThe reader's own wis
             putJsonArray("required") { props.forEach { add(it.first) } }; put("additionalProperties", false)
         }
         private fun type(t: String) = buildJsonObject { put("type", t) }
-        val schema = obj("queries" to buildJsonObject { put("type", "array"); put("items", obj("text" to type("string"), "book" to type("integer"))) }, "answer" to type("string"), "basis" to type("string"))
+        val schema = obj("queries" to buildJsonObject { put("type", "array"); put("items", obj("text" to type("string"), "book" to type("integer"))) }, "basis" to type("string"), "answer" to type("string"))
     }
 }

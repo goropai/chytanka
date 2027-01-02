@@ -32,6 +32,17 @@ class TalkTest {
         assertEquals("books", a.basis); assertEquals(1, f.seen.size); assertEquals("Хто запалює лампу? А чому?", asked)
     }
 
+    /** Запитання іншою мовою: перше «не знайдено» без власного пошуку не приймаємо й не показуємо. */
+    @Test fun insistsOnSearchBeforeGivingUp() = runBlocking {
+        val f = Fake("""{"queries":[],"basis":"none","answer":"No key here."}""", search("ключ число"), """{"queries":[],"basis":"books","answer":"41 [[1]]."}"""); val parts = ArrayList<String>()
+        val e = object : LlmEngine by f { override suspend fun stream(system: String, user: String, schema: JsonObject, onPart: (String) -> Unit) = f.complete(system, user, schema).also { onPart(it.json) } }
+        val a = Talk(e, TalkOptions()) { q, _ -> if ("ключ" in q.text) listOf(found(1)) else emptyList() }.ask("What number is on the key?", emptyList(), books, onPart = { parts += it })
+        assertEquals("41 ⟦1⟧.", a.text); assertEquals("books", a.basis); assertEquals(listOf("41 ⟦1⟧."), parts)
+        assertNull(f.seen[0]["search_first"]); assertNotNull(f.seen[1]["search_first"]); assertNull(f.seen[2]["search_first"])
+        // Якщо модель і після цього відмовилася, приймаємо: зайвих звернень немає.
+        val g = Fake(*Array(5) { """{"queries":[],"basis":"none","answer":"Немає."}""" }); assertEquals("none", Talk(g, TalkOptions()) { _, _ -> emptyList() }.ask("?", emptyList(), books).basis); assertEquals(2, g.seen.size)
+    }
+
     /** Модель, яка лише шукає, не повинна витрачати запити без кінця. */
     @Test fun stopsSearching() = runBlocking {
         val f = Fake(*Array(9) { search("слово $it") })
@@ -46,7 +57,7 @@ class TalkTest {
 
     @Test fun waitsOnceForRateLimitAndRetriesBrokenReply() = runBlocking {
         val steps = ArrayList<Step>()
-        val a = Talk(Fake(EngineException.RateLimited(1, "ліміт"), "не json", """{"queries":[],"answer":"Так","basis":"none"}"""), TalkOptions()) { _, _ -> emptyList() }.ask("?", emptyList(), books, onStep = { steps += it })
+        val a = Talk(Fake(EngineException.RateLimited(1, "ліміт"), "не json", """{"queries":[],"answer":"Так","basis":"none"}""", """{"queries":[],"answer":"Так","basis":"none"}"""), TalkOptions()) { _, _ -> emptyList() }.ask("?", emptyList(), books, onStep = { steps += it })
         assertEquals("none", a.basis); assertEquals(1, steps.count { it is Step.Wait })
         assertFailsWith<EngineException.Unavailable> { Talk(Fake(EngineException.Unavailable("квота")), TalkOptions()) { _, _ -> emptyList() }.ask("?", emptyList(), books) }; Unit
     }

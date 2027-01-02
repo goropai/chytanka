@@ -3,6 +3,7 @@ package io.github.goropai.chytanka.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import androidx.compose.foundation.*
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -108,6 +109,9 @@ fun ChatScreen(book: Long, key: Long, back: () -> Unit, go: (Route) -> Unit) {
             var shown by rememberSaveable { mutableStateOf("") }; val last = "$id/${messages.lastOrNull()?.id}/${now != null}/${now?.failed}/${now?.hint}/${now?.partial?.isNotEmpty()}"
             LaunchedEffect(focus, messages) { val i = messages.indexOfFirst { it.id == focus }; if (focus != 0L && i >= 0) { shown = last; list.scrollToItem((i - 1).coerceAtLeast(0)); focus = 0 } }
             LaunchedEffect(last) { if (focus == 0L && messages.isNotEmpty() && shown != last) { shown = last; val answer = messages.last().let { !it.mine } && now == null; list.animateScrollToItem(if (answer) (messages.size - 2).coerceAtLeast(0) else if (now?.partial?.isNotEmpty() == true) (messages.size - 1).coerceAtLeast(0) else messages.size) } }
+            // Клавіатура зменшує вікно знизу: якщо видно було кінець розмови, лишаємося на ньому.
+            LaunchedEffect(list) { var height = 0; var end = false
+                snapshotFlow { list.layoutInfo.viewportSize.height to list.canScrollForward }.collect { (h, more) -> if (h < height && end) list.scrollBy((height - h).toFloat()) else end = !more; height = h } }
             LazyColumn(Modifier.weight(1f).fillMaxWidth(), list, PaddingValues(16.dp, 8.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 if (messages.isEmpty()) item { Welcome(books.size, books.count { states[it.id] == BookIndex.State.READY }, books.count { states[it.id] == BookIndex.State.SCAN }, spec, { options = true }) { go(Route.Settings) } }
                 items(messages, { it.id }) { m -> if (m.mine) Mine(m.text) else Reply(m, open, m.preset?.takeIf { !busy }?.let { p -> messages.lastOrNull { it.mine && it.id < m.id }?.let { q -> { run(p, q.text, true) } } }) { if (speaking) talker.stop() else { heard = -1; talker.start(); talker.feed(m.text, true) } } }
